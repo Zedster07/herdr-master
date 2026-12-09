@@ -1,0 +1,21 @@
+#!/bin/sh
+# Installs the decision reminders (PROTOCOL.md section 25) for this user:
+# tools/reminders.py -> ~/herdr-master/team/reminders.py, and the
+# herdr-reminders service and timer -> ~/.config/systemd/user, then turns
+# the timer on. Run again after changing them. Local only: the script reads
+# the state folder and calls notify-send; nothing is sent anywhere else.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TEAM="$HOME/herdr-master/team"
+UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+mkdir -p "$TEAM" "$UNITS"
+python3 -m py_compile "$ROOT/tools/reminders.py"
+if [ -f "$TEAM/reminders.py" ] && ! cmp -s "$ROOT/tools/reminders.py" "$TEAM/reminders.py"; then
+    cp "$TEAM/reminders.py" "$TEAM/reminders.py.bak-$(date +%s)"
+fi
+install -m 755 "$ROOT/tools/reminders.py" "$TEAM/reminders.py.tmp" && mv "$TEAM/reminders.py.tmp" "$TEAM/reminders.py"
+install -m 644 "$ROOT/tools/herdr-reminders.service" "$UNITS/herdr-reminders.service"
+install -m 644 "$ROOT/tools/herdr-reminders.timer" "$UNITS/herdr-reminders.timer"
+systemctl --user daemon-reload
+systemctl --user enable --now herdr-reminders.timer
+systemctl --user list-timers herdr-reminders.timer --no-pager

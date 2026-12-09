@@ -1,0 +1,34 @@
+{
+  "%n open questions": {
+    "one": "%n open question",
+    "other": "%n open questions"
+  },
+  "%n undelivered": {
+    "one": "%n undelivered",
+    "other": "%n undelivered"
+  },
+  "%n need you": {
+    "one": "%n needs you",
+    "other": "%n need you"
+  },
+  "%n images": {
+    "one": "%n image",
+    "other": "%n images"
+  },
+  "Submit %n answers": {
+    "one": "Submit %n answer",
+    "other": "Submit %n answers"
+  },
+  "Sent %n answers to %1": {
+    "one": "Sent %n answer to %1",
+    "other": "Sent %n answers to %1"
+  },
+  "%n background tasks": {
+    "one": "%n background task",
+    "other": "%n background tasks"
+  },
+  "%n background tasks are running. Closing will stop them:": {
+    "one": "A background task is running. Closing will stop it:",
+    "other": "%n background tasks are running. Closing will stop them:"
+  }
+}

@@ -1,0 +1,34 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="AgentCard.qml">AgentCard.qml</file>
+        <file alias="QuestionBlock.qml">QuestionBlock.qml</file>
+        <file alias="StatusDot.qml">StatusDot.qml</file>
+        <file alias="ChoiceButton.qml">ChoiceButton.qml</file>
+        <file alias="NoteField.qml">NoteField.qml</file>
+        <file alias="AttachmentChips.qml">AttachmentChips.qml</file>
+        <file alias="ImageDropArea.qml">ImageDropArea.qml</file>
+        <file alias="SessionPanel.qml">SessionPanel.qml</file>
+        <file alias="SectionTitle.qml">SectionTitle.qml</file>
+        <file alias="IdleWorkspaceEntry.qml">IdleWorkspaceEntry.qml</file>
+        <file alias="SessionRow.qml">SessionRow.qml</file>
+        <file alias="CardRow.qml">CardRow.qml</file>
+        <file alias="LinkChip.qml">LinkChip.qml</file>
+        <file alias="MasterReplyPanel.qml">MasterReplyPanel.qml</file>
+        <file alias="LockBanner.qml">LockBanner.qml</file>
+        <file alias="PermissionPrompt.qml">PermissionPrompt.qml</file>
+        <file alias="PeekDrawer.qml">PeekDrawer.qml</file>
+        <file alias="AwayDigest.qml">AwayDigest.qml</file>
+        <file alias="NewAgentDialog.qml">NewAgentDialog.qml</file>
+        <file alias="PhoneDialog.qml">PhoneDialog.qml</file>
+        <file alias="StoriesDialog.qml">StoriesDialog.qml</file>
+        <file alias="TeamDialog.qml">TeamDialog.qml</file>
+        <file alias="TechDialog.qml">TechDialog.qml</file>
+        <file alias="ScoutDialog.qml">ScoutDialog.qml</file>
+        <file alias="DecisionsDialog.qml">DecisionsDialog.qml</file>
+        <file alias="LinksDialog.qml">LinksDialog.qml</file>
+        <file alias="fitwords.js">fitwords.js</file>
+        <file alias="WrapCheckBox.qml">WrapCheckBox.qml</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+    </qresource>
+</RCC>

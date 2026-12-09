@@ -1,0 +1,128 @@
+#!/bin/bash
+# herdr-master-mdview <file.md>
+#
+# Shows a Markdown file rendered, in a browser app window: cmark-gfm (GitHub's
+# renderer: tables, strikethrough, autolinks, task lists; raw HTML is left
+# out) into a self-contained page styled with the current Omarchy theme,
+# written to $XDG_RUNTIME_DIR/herdr-master-md/<hash>.html, with <base> at the
+# file's folder so relative links and images work. Opened with
+# omarchy-launch-webapp (Chromium in app mode), else the browser.
+#
+# Without cmark-gfm: glow in a floating terminal (herdr-master-float), and a
+# "notice:" line on stderr that Herdr Master shows.
+#
+# Exit status: 127 if nothing can show it (message on stderr), else what the
+# launcher returned.
+
+set -u
+file=${1:-}
+[[ -n $file ]] || { echo "usage: herdr-master-mdview <file.md>" >&2; exit 2; }
+[[ -r $file ]] || { echo "can't read $file" >&2; exit 1; }
+file=$(realpath -- "$file")
+here=$(dirname -- "$(realpath -- "$0")")
+
+# Our own helpers: beside this one first (build/ or /usr/bin), then PATH.
+helper() { if [[ -x $here/$1 ]]; then echo "$here/$1"; else command -v "$1"; fi; }
+
+if ! command -v cmark-gfm >/dev/null; then
+  float=$(helper herdr-master-float) || { echo "cmark-gfm isn't installed, and herdr-master-float is missing" >&2; exit 127; }
+  command -v glow >/dev/null || { echo "neither cmark-gfm nor glow is installed" >&2; exit 127; }
+  echo "notice: Install cmark-gfm for the rendered view (sudo pacman -S cmark-gfm); showing it with glow meanwhile." >&2
+  exec "$float" glow -p -s auto -w '{cols}' "$file"
+fi
+
+# Theme colours, with Tokyo Night as the fallback.
+colors="$HOME/.local/state/omarchy/current/theme/colors.toml"
+color() {
+  local value=""
+  [[ -r $colors ]] && value=$(sed -n "s/^$1[[:space:]]*=[[:space:]]*\"\\(#[0-9a-fA-F]\\{3,8\\}\\)\".*/\\1/p" "$colors" | head -1)
+  echo "${value:-$2}"
+}
+bg=$(color background "#1a1b26")
+fg=$(color foreground "#a9b1d6")
+bright=$(color bright_foreground "#c0caf5")
+accent=$(color accent "#7aa2f7")
+code_bg=$(color lighter_background "#24283b")
+border=$(color muted "#414868")
+dim=$(color dark_foreground "#565f89")
+mode=$(sed -n 's/^mode[[:space:]]*=[[:space:]]*"\(dark\|light\)".*/\1/p' "$colors" 2>/dev/null | head -1)
+
+out="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/herdr-master-md"
+mkdir -p "$out" && chmod 700 "$out" || { echo "can't write to $out" >&2; exit 1; }
+html="$out/$(printf '%s' "$file" | sha256sum | cut -c1-16).html"
+
+escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+title=$(basename -- "$file" | escape)
+# file:// URL of the folder, percent-encoded (bytes outside A-Z a-z 0-9 - . _ ~ /).
+urlencode() {
+  local LC_ALL=C s=$1 out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case $c in [A-Za-z0-9._~/-]) out+=$c ;; *) printf -v c '%%%02X' "'$c"; out+=$c ;; esac
+  done
+  printf '%s' "$out"
+}
+base="file://$(urlencode "$(dirname -- "$file")")/"
+
+# No "--": cmark-gfm doesn't take it. $file is absolute, so it can't pass
+# for an option.
+body=$(cmark-gfm --extension table --extension strikethrough --extension autolink --extension tasklist --to html "$file") || {
+  echo "cmark-gfm could not render $file" >&2
+  exit 1
+}
+
+tmp="$html.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp" <<HTML || { echo "can't write $tmp" >&2; exit 1; }
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="${mode:-dark}">
+<title>$title</title>
+<base href="$base">
+<style>
+:root { --bg: $bg; --fg: $fg; --bright: $bright; --accent: $accent; --code: $code_bg; --border: $border; --dim: $dim; }
+html { background: var(--bg); }
+body { margin: 0 auto; max-width: 900px; padding: 40px 32px 80px; color: var(--fg); background: var(--bg);
+  font: 16px/1.65 -apple-system, "Segoe UI", "Noto Sans", "Adwaita Sans", "Inter", Helvetica, Arial, sans-serif; }
+h1, h2, h3, h4, h5, h6 { color: var(--bright); line-height: 1.25; margin: 1.6em 0 0.6em; font-weight: 600; }
+h1 { font-size: 2em; padding-bottom: .3em; border-bottom: 1px solid var(--border); margin-top: 0; }
+h2 { font-size: 1.5em; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
+h3 { font-size: 1.25em; }
+p, ul, ol, table, pre, blockquote { margin: 0 0 1em; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+strong { color: var(--bright); }
+code, pre, kbd, samp { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", "Fira Code", ui-monospace, monospace; font-size: .9em; }
+code { background: var(--code); padding: .15em .4em; border-radius: 4px; }
+pre { background: var(--code); padding: 14px 16px; border-radius: 6px; overflow: auto; line-height: 1.45; }
+pre code { background: none; padding: 0; font-size: .88em; }
+blockquote { color: var(--dim); border-left: 4px solid var(--border); padding: 0 1em; margin-left: 0; }
+hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+table { border-collapse: collapse; display: block; overflow: auto; }
+th, td { border: 1px solid var(--border); padding: 6px 13px; }
+th { color: var(--bright); background: var(--code); }
+img { max-width: 100%; }
+li + li { margin-top: .25em; }
+li > input[type=checkbox] { margin: 0 .4em 0 -1.3em; vertical-align: middle; }
+ul:has(> li > input[type=checkbox]) { list-style: none; }
+del { color: var(--dim); }
+</style>
+</head><body>
+$body
+</body></html>
+HTML
+mv -f "$tmp" "$html" || { echo "can't write $html" >&2; exit 1; }
+trap - EXIT
+
+url="file://$html"
+# The browser's own chatter isn't ours to report.
+if command -v omarchy-launch-webapp >/dev/null; then
+  exec omarchy-launch-webapp "$url" 2>/dev/null
+elif command -v chromium >/dev/null; then
+  exec setsid chromium --app="$url" 2>/dev/null
+elif command -v xdg-open >/dev/null; then
+  exec xdg-open "$url"
+fi
+echo "no browser to show $html" >&2
+exit 127

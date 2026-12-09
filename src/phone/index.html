@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>Herdr Master</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header id="top">
+  <h1 class="title">Herdr Master</h1>
+  <div id="summary" class="muted"></div>
+  <div id="banner" class="banner" role="alert" hidden></div>
+  <div id="flash" class="flash" role="status" aria-live="polite" hidden></div>
+</header>
+<main id="main"><p class="muted">Loading…</p></main>
+<nav id="tabbar" class="tabbar" role="tablist" aria-label="Views" hidden></nav>
+<div id="confirm" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+  <div class="sheet">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-what" class="muted"></p>
+    <pre id="confirm-body"></pre>
+    <div class="row">
+      <button id="confirm-cancel" type="button">Cancel</button>
+      <button id="confirm-ok" type="button" class="primary"></button>
+    </div>
+  </div>
+</div>
+</body>
+</html>

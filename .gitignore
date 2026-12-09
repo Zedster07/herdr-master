@@ -1,0 +1,10 @@
+/build/
+/pkgbuild/pkg/
+/pkgbuild/src/
+*.pkg.tar.*
+/fixtures/outbox.jsonl
+/fixtures/dashboard-drafts.json
+/fixtures/dashboard.lock
+__pycache__/
+/kit/private.json
+/kit/test.env

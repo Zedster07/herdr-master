@@ -1,0 +1,109 @@
+#!/bin/bash
+# Publish the committed source to the public GitHub repo, and optionally a
+# release with the package the one-line installer downloads.
+#
+#   kit/publish ["message"]            push HEAD's files as one new public commit
+#   kit/publish --release ["message"]  ... and build + upload release v<pkgver>
+#
+# The public repo has its own history: each publish is one commit whose files
+# are exactly HEAD's, on top of the last public commit. The local history
+# (with its personal examples) never leaves this machine.
+#
+# Every check runs before anything is pushed: a clean tree, the privacy scan
+# of every committed file and of the message, kit/share/ matching what
+# make-share generates now, and (with --release) the package build with its
+# own privacy check. A release is uploaded as a draft and only made public
+# once all its files are there.
+set -euo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+gh_repo="Zedster07/herdr-master"
+url="git@github.com:$gh_repo.git"
+release=0
+[[ "${1:-}" == "--release" ]] && { release=1; shift; }
+message="${1:-$(git log -1 --format=%s)}"
+fail() { echo "publish: $*" >&2; exit 1; }
+
+[[ -z "$(git status --porcelain)" ]] || fail "commit or stash your changes first"
+[[ -f kit/private.json ]] || fail "kit/private.json is missing, so the privacy check can't run"
+
+# The word list must be real: an empty or misnamed one would let everything through.
+words="$(python3 -c '
+import json, sys
+w = json.load(open(sys.argv[1])).get("words")
+if not isinstance(w, list) or not w or not all(isinstance(x, str) and x for x in w):
+    sys.exit("kit/private.json: \"words\" must be a non-empty list of strings")
+print("|".join(w))' kit/private.json)" || fail "kit/private.json is unusable (above)"
+pattern="${words}|/home/(?!you\\b|x\\b|u\\b|me\\b|user\\b|someone\\b)[A-Za-z0-9_-]+|[A-Za-z0-9._%+-]+@(?!example\\.com|else\\.com|github\\.com)[A-Za-z0-9-]+\\.[A-Za-z]{2,}"
+
+# git grep: 0 found, 1 nothing found, anything else = the scan didn't run.
+rc=0; found="$(git grep -n -I -i -P "$pattern" HEAD -- . ':!LICENSE')" || rc=$?
+(( rc <= 1 )) || fail "the privacy scan failed to run (git grep exit $rc)"
+[[ -z "$found" ]] || { echo "publish: personal details in committed files:" >&2; echo "$found" | cut -c1-160 >&2; exit 1; }
+rc=0; grep -q -i -P "$pattern" <<<"$message" || rc=$?
+(( rc == 1 )) || fail "the commit message holds a personal detail (or couldn't be checked): pass a message"
+echo "publish: privacy check passed ($(tr '|' '\n' <<<"$words" | wc -l) words, home paths, emails)"
+
+# kit/share/ is what a clone builds with: it must match the live protocol.
+share_tmp="$(mktemp -d -t herdr-master-share.XXXXXX)"
+out=""
+trap 'rm -rf "$share_tmp" ${out:+"$out"}' EXIT
+kit/make-share "$share_tmp/share" >/dev/null
+[[ -z "$(git status --porcelain kit/share)" ]] \
+  || fail "kit/share/ was out of date and has been refreshed: review and commit it, then publish again"
+
+if (( release )); then
+  ver="$(bash -c 'source pkgbuild/PKGBUILD >/dev/null 2>&1; printf %s "$pkgver"')"
+  [[ "$ver" =~ ^[0-9][0-9A-Za-z._]*$ ]] || fail "couldn't read a valid pkgver from pkgbuild/PKGBUILD (got \"$ver\")"
+  tag="v$ver"
+  # A draft left by a failed upload is ours to replace; a public one isn't.
+  if state="$(gh release view "$tag" --repo "$gh_repo" --json isDraft -q .isDraft 2>&1)"; then
+    if [[ "$state" == "true" ]]; then
+      echo "publish: replacing the unfinished draft release $tag"
+      gh release delete "$tag" --repo "$gh_repo" --yes --cleanup-tag
+    else
+      fail "release $tag is already public: bump pkgver for a new one"
+    fi
+  elif [[ "$state" != *"release not found"* ]]; then
+    fail "couldn't ask GitHub about release $tag: $state"
+  fi
+  out="$(mktemp -d -t herdr-master-release.XXXXXX)"
+  kit/build-dist "$out"      # builds and privacy-checks the package
+fi
+
+git remote get-url github >/dev/null 2>&1 || git remote add github "$url"
+tree="$(git rev-parse 'HEAD^{tree}')"
+rc=0; remote_head="$(git ls-remote --exit-code github refs/heads/main | cut -f1)" || rc=$?
+if (( rc == 2 )); then
+  commit="$(git commit-tree "$tree" -m "$message")"     # the first public commit
+elif (( rc != 0 )); then
+  fail "couldn't reach $url (git ls-remote exit $rc)"
+else
+  git fetch --quiet github main
+  if [[ "$(git rev-parse "$remote_head^{tree}")" == "$tree" ]]; then
+    echo "publish: GitHub already has exactly these files"
+    commit=""
+  else
+    commit="$(git commit-tree "$tree" -p "$remote_head" -m "$message")"
+  fi
+fi
+if [[ -n "$commit" ]]; then
+  git push github "$commit:refs/heads/main"
+  echo "publish: pushed $(git rev-parse --short "$commit") to $url"
+fi
+
+if (( release )); then
+  target="$(git ls-remote github refs/heads/main | cut -f1)"
+  shopt -s nullglob
+  assets=("$out"/herdr-master-*.pkg.tar.zst "$out"/herdr-master-*.pkg.tar.zst.sha256 "$out/install.sh")
+  (( ${#assets[@]} == 3 )) || fail "expected 3 release files in $out, found ${#assets[@]}"
+  gh release create "$tag" --repo "$gh_repo" --draft --target "$target" \
+    --title "Herdr Master $ver" \
+    --notes "Install or update: \`curl -fsSL https://raw.githubusercontent.com/$gh_repo/main/install.sh | bash\`" \
+    "${assets[@]}" \
+    || fail "the upload failed; the draft $tag (if any) is replaced on the next run of kit/publish --release"
+  gh release edit "$tag" --repo "$gh_repo" --draft=false \
+    || fail "uploaded, but making $tag public failed: run gh release edit $tag --repo $gh_repo --draft=false"
+  echo "publish: release $tag is up"
+fi

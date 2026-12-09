@@ -1,0 +1,58 @@
+pkgname=herdr-master
+pkgver=0.19.0
+pkgrel=1
+pkgdesc="One card per herdr agent: read master's briefings and answer its questions"
+arch=('x86_64' 'aarch64')
+license=('MIT')
+# Everything the app, its scripts, the watcher and master use (audited for
+# 0.12.3): Qt (Quick, Controls/Material, Wayland, HTTP server for the phone),
+# qrencode (phone pairing QR), jq (herdr-master-float), python (the watcher,
+# stdlib only; Stories' reindex), wl-clipboard (pasting images), libnotify
+# (notify-send), xdg-utils (xdg-open), git (folder names in New agent),
+# hyprland (hyprctl: focus, window size, rounding), xdg-terminal-exec (the
+# terminal for setup and Install…), noto-fonts-emoji (the agents' emoji).
+# Omarchy's own commands (omarchy-*) are used when there, with fallbacks.
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'qt6-httpserver' 'qrencode' 'jq'
+         'python' 'wl-clipboard' 'libnotify' 'xdg-utils' 'git' 'hyprland'
+         'xdg-terminal-exec' 'noto-fonts-emoji')
+# herdr and Claude Code are needed, but optional here: a user who installed
+# them another way (their installer in ~/.local/bin, cargo, mise, npm) keeps
+# their own copy. A hard depends would put a second one in /usr/bin, which
+# comes first in Omarchy's PATH (or conflict with npm's /usr/bin/claude).
+# The app finds whichever copy the user has, and offers to install what's
+# missing (sudo pacman -S --needed herdr claude-code). Tailscale likewise:
+# install.sh (in dist/) installs all three only where they're missing, and
+# starts tailscaled.
+optdepends=('herdr: the terminal workspace the agents run in (needed; any install of 0.9.5 or later)'
+            'claude-code: Claude Code, which master and the agents run (needed; any install)'
+            'tailscale: answer from your phone (Phone dialog; install.sh installs it)'
+            'cmark-gfm: read Markdown links rendered'
+            'chromium: show them in an app window'
+            'glow: read Markdown links in a terminal without cmark-gfm'
+            'sublime-text-4: edit them (Shift-click)')
+makedepends=('gcc' 'make')
+options=('!debug')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 build/herdr-master "$pkgdir/usr/bin/herdr-master"
+  install -Dm755 bin/herdr-master-float "$pkgdir/usr/bin/herdr-master-float"
+  install -Dm755 bin/herdr-master-mdview "$pkgdir/usr/bin/herdr-master-mdview"
+  install -Dm644 systemd/herdr-server.service "$pkgdir/usr/lib/systemd/user/herdr-server.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  # What master needs (skills, watcher, protocol, master's folder), checked
+  # for personal details: the build stops if any would ship.
+  kit/make-share "$srcdir/share"
+  cp -r --no-preserve=ownership "$srcdir/share" "$pkgdir/usr/share/herdr-master"
+  chmod -R u=rwX,go=rX "$pkgdir/usr/share/herdr-master"
+  chmod 755 "$pkgdir/usr/share/herdr-master/herdr-watch.py"
+  install -Dm644 "$startdir/herdr-master.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/herdr-master.svg"
+  install -Dm644 "$startdir/herdr-master.desktop" "$pkgdir/usr/share/applications/herdr-master.desktop"
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Herdr Master
+Comment=Read master's briefings and answer every agent's questions
+Exec=herdr-master
+Icon=herdr-master
+Terminal=false
+Categories=Utility;Development;
+StartupWMClass=herdr-master

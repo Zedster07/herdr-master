@@ -1,0 +1,5 @@
+{"v":1,"agent":"tests","label":"🧪 tests","pane_id":"wC:p1","topic":"Flaky integration suite","updated_at":"2026-12-03T16:52:00+01:00","seq":7,
+"headline":"Two flaky tests traced to a shared temp folder",
+"briefing":"- `upload_resume` and `upload_cancel` both write to `/tmp/up`.\n- Fix is one line each; 200 reruns green locally.","state":"needs_you",
+"questions":[{"id":"q-merge","text":"Merge the fix to main?","kind":"confirm","options":[{"id":"merge","label":"Merge it"},{"id":"cancel","label":"Not yet"}]}],
+"actions":[{"id":"open","label":"Open in herdr"},{"id":"status","label":"Ask for status","message":"status of tests"}],"history":[]}

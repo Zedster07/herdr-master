@@ -1,0 +1,10 @@
+{"v":1,"agent":"docs","label":"📚 docs","pane_id":"wB:p1","topic":"User guide rewrite","updated_at":"2026-12-03T16:40:00+01:00","seq":4,
+"headline":"Getting-started chapter rewritten; screenshots are out of date",
+"briefing":"- Chapters 1–3 now follow the new install flow.\n- 14 screenshots still show the old sidebar.\n- Glossary merged into the index.",
+"state":"needs_you",
+"questions":[
+ {"id":"q-shots","text":"Retake the 14 screenshots now or after the sidebar redesign lands?","kind":"single","options":[{"id":"later","label":"After the redesign","recommended":true},{"id":"now","label":"Now"}],"allow_text":true},
+ {"id":"q-langs","text":"Which translations should ship with v2?","kind":"multi","options":[{"id":"fr","label":"French","recommended":true},{"id":"de","label":"German"},{"id":"ar","label":"Arabic","recommended":true}]}
+],
+"actions":[{"id":"open","label":"Open in herdr"},{"id":"status","label":"Ask for status","message":"status of docs"}],
+"history":[{"at":"2026-12-03T14:05:00+01:00","headline":"Outline agreed, chapter 1 drafted"}]}

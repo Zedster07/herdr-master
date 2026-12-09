@@ -1,0 +1,29 @@
+# herdr's server as a user service (Herdr Master v0.7.0), so it is there
+# after login without depending on how the desktop was started.
+#
+# It starts with the graphical session, so agents in its panes get
+# WAYLAND_DISPLAY (clipboard, notifications). If a server already owns the
+# socket (e.g. Omarchy's Hyprland autostart got there first), the condition
+# fails and the unit is skipped cleanly: never a second server, never a
+# takeover. Enable with:  systemctl --user enable herdr-server
+[Unit]
+Description=herdr server (terminal multiplexer for coding agents)
+Documentation=https://herdr.dev
+After=graphical-session.target
+
+[Service]
+Type=simple
+# Skip (not fail) when a server is already running. Same PATH as below,
+# so it finds the same herdr.
+ExecCondition=/usr/bin/env PATH=${PATH}:%h/.local/share/mise/shims:%h/.local/share/mise/command-wrappers/bin:%h/.local/bin:%h/.cargo/bin /bin/sh -c '! herdr status 2>/dev/null | grep -Eq "^ *status: *running"'
+# The session's PATH, plus where mise and ~/.local/bin put claude & co.
+ExecStart=/usr/bin/env PATH=${PATH}:%h/.local/share/mise/shims:%h/.local/share/mise/command-wrappers/bin:%h/.local/bin:%h/.cargo/bin herdr server
+# `herdr server stop` exits 0 and is left alone; a crash is restarted.
+Restart=on-failure
+RestartSec=3
+# Exit 1 is "a server is already running" (it raced the check): not a crash
+# to retry forever.
+RestartPreventExitStatus=1
+
+[Install]
+WantedBy=graphical-session.target

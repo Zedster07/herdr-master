@@ -1,0 +1,77 @@
+#!/bin/sh
+# Installs the current build for this user only, without sudo:
+#   ~/.local/bin/herdr-master (+ herdr-master-float, herdr-master-mdview)
+#   ~/.local/share/applications/herdr-master.desktop  (wins over the package's)
+#   ~/.local/share/icons/hicolor/scalable/apps/herdr-master.svg
+#   ~/.local/share/herdr-master/build.json            (what's installed; the
+#                                                       running app offers to relaunch)
+# The pacman package stays as it is. `bin/install-user --uninstall` removes
+# only these files; `sudo pacman -R herdr-master` removes only the package.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+BIN="$HOME/.local/bin"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS="$DATA/applications"
+ICON="$DATA/icons/hicolor/scalable/apps/herdr-master.svg"
+INFO="$DATA/herdr-master"
+
+# Launchers watch the applications folder and GTK ignores an icon cache
+# older than its folder, so no cache is rebuilt (mimeinfo.cache and
+# icon-theme.cache are left as they are).
+refresh_launcher() { :; }
+
+if [ "${1:-}" = "--uninstall" ]; then
+  rm -f "$BIN/herdr-master" "$BIN/herdr-master-float" "$BIN/herdr-master-mdview" \
+        "$APPS/herdr-master.desktop" "$ICON" "$INFO/build.json"
+  rmdir "$INFO" 2>/dev/null || true
+  refresh_launcher
+  echo "Removed the user-level herdr-master. The package (if installed) is used again."
+  exit 0
+fi
+
+[ -x "$ROOT/build/herdr-master" ] || { echo "No build yet: run bin/build first." >&2; exit 1; }
+
+# Each file is written beside its target and renamed over it, so a running
+# app keeps its own (old) file and nothing is ever half-written. Leftovers of
+# a failed run are cleaned up.
+tmp=""
+cleanup() {
+  rm -f "$BIN/herdr-master.new" "$BIN/herdr-master-float.new" "$BIN/herdr-master-mdview.new" \
+        "$ICON.new" "$APPS/herdr-master.desktop.new" "$INFO/build.json.new" ${tmp:+"$tmp"}
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+put() { # mode source target
+  mkdir -p "$(dirname "$3")"
+  install -m "$1" "$2" "$3.new"
+  mv -f "$3.new" "$3"
+}
+
+put 755 "$ROOT/bin/herdr-master-float" "$BIN/herdr-master-float"
+put 755 "$ROOT/bin/herdr-master-mdview" "$BIN/herdr-master-mdview"
+put 644 "$ROOT/pkgbuild/herdr-master.svg" "$ICON"
+# Smoke test before anything replaces the installed app.
+QT_QPA_PLATFORM=offscreen "$ROOT/build/herdr-master" --self-test >/dev/null 2>&1 \
+  || { echo "build/herdr-master fails its self-test (QT_QPA_PLATFORM=offscreen build/herdr-master --self-test); nothing installed." >&2; exit 1; }
+put 755 "$ROOT/build/herdr-master" "$BIN/herdr-master"
+# The launcher entry only once its binary is there. Exec with the full
+# path: ~/.local/bin comes after /usr/bin in PATH here.
+tmp="$(mktemp)"
+sed "s|^Exec=herdr-master\$|Exec=$BIN/herdr-master|" "$ROOT/pkgbuild/herdr-master.desktop" > "$tmp"
+grep -q "^Exec=$BIN/herdr-master\$" "$tmp" || { echo "The .desktop file has no plain Exec=herdr-master line to point at $BIN." >&2; exit 1; }
+put 644 "$tmp" "$APPS/herdr-master.desktop"
+# build.json last: the running app looks at it.
+
+version="$(sed -n 's/^pkgver=//p' "$ROOT/pkgbuild/PKGBUILD")"
+commit="$(git -C "$ROOT" describe --always --dirty 2>/dev/null || echo unknown)"
+mkdir -p "$INFO"
+printf '{"version": "%s", "commit": "%s", "installed_at": "%s", "binary": "%s"}\n' \
+  "$version" "$commit" "$(date -Iseconds)" "$BIN/herdr-master" > "$INFO/build.json.new"
+mv -f "$INFO/build.json.new" "$INFO/build.json"
+refresh_launcher
+
+echo "Installed herdr-master $version ($commit) in $BIN for $(id -un)."
+if pgrep -x herdr-master >/dev/null 2>&1; then
+  echo "A running herdr-master (0.8 or later) now shows \"Update available\": click Relaunch."
+fi

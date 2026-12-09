@@ -1,0 +1,108 @@
+#!/bin/bash
+# herdr-master-float <command> [args...]
+#
+# Runs a command in a floating terminal window, 60% x 80% of the screen and
+# centred, which closes when the command exits. Herdr Master uses it to view
+# Markdown with glow. The window gets the app-id "TUI.float" (matched whole),
+# which Omarchy's own window rule already floats; the size is then set here,
+# since that rule fixes floats at 875x600. An argument that is exactly {cols}
+# becomes the terminal's width once the window has its final size.
+#
+# Exit status, read by Herdr Master to fall back to xdg-open with a notice:
+#   127  the command or a terminal isn't installed (message on stderr)
+#   1    the terminal quit before showing a window
+#   0    the window is up (or the terminal is still starting after 1.5 s;
+#        it is sized when it shows)
+
+set -u
+(($# > 0)) || { echo "usage: herdr-master-float <command> [args...]" >&2; exit 2; }
+command -v "$1" >/dev/null || { echo "$1 is not installed" >&2; exit 127; }
+
+class="TUI.float"
+ready="${XDG_RUNTIME_DIR:-/tmp}/herdr-master-float.$$"
+rm -f "$ready"
+
+# Inside the terminal: wait (at most 2 s) until the window has its size, put
+# the width into {cols}, then become the command.
+inner='ready=$1; shift
+for _ in $(seq 40); do [ -e "$ready" ] && break; sleep 0.05; done
+rm -f "$ready"
+cols=$(tput cols 2>/dev/null || echo 100)
+args=(); for a in "$@"; do if [ "$a" = "{cols}" ]; then args+=("$((cols > 6 ? cols - 4 : cols))"); else args+=("$a"); fi; done
+exec "${args[@]}"'
+
+# Without Hyprland's tools the window still opens, just not sized by us.
+can_size=true
+command -v hyprctl >/dev/null && command -v jq >/dev/null || can_size=false
+addresses() { hyprctl clients -j 2>/dev/null | jq -r --arg c "$class" '.[] | select(.class == $c) | .address'; }
+before=""
+$can_size && before=$(addresses)
+
+terminal=$(xdg-terminal-exec --print-id 2>/dev/null || true)
+terminal=${terminal%%:*}
+case "$terminal" in
+org.wezfurlong.wezterm.desktop)
+  # wezterm's desktop entry doesn't say how to set an app-id, so
+  # xdg-terminal-exec would drop it: ask wezterm directly.
+  command -v wezterm >/dev/null || { echo "wezterm is not installed" >&2; exit 127; }
+  setsid wezterm start --always-new-process --class "$class" -- bash -c "$inner" bash "$ready" "$@" >/dev/null 2>&1 &
+  ;;
+*)
+  command -v xdg-terminal-exec >/dev/null || { echo "no terminal (xdg-terminal-exec) is installed" >&2; exit 127; }
+  setsid xdg-terminal-exec --app-id="$class" -e bash -c "$inner" bash "$ready" "$@" >/dev/null 2>&1 &
+  ;;
+esac
+pid=$!
+
+if ! $can_size; then
+  touch "$ready"
+  exit 0
+fi
+
+size() {
+  local window=$1 width height
+  read -r width height < <(hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.focused) | "\((.width / .scale * 0.6) | floor) \((.height / .scale * 0.8) | floor)"')
+  if [[ ${width:-} =~ ^[0-9]+$ && ${height:-} =~ ^[0-9]+$ ]]; then
+    hyprctl dispatch "hl.dsp.window.resize({ x = $width, y = $height, relative = false, window = \"address:$window\" })" >/dev/null 2>&1
+    hyprctl dispatch "hl.dsp.window.center({ window = \"address:$window\" })" >/dev/null 2>&1
+  else
+    echo "herdr-master-float: no focused monitor to size the window by" >&2
+  fi
+  touch "$ready"
+}
+
+find_window() { comm -13 <(sort <<<"$before") <(addresses | sort) | head -1; }
+
+# Up to 1.5 s here, so Herdr Master hears about a terminal that dies.
+for _ in $(seq 15); do
+  window=$(find_window)
+  [[ -n $window ]] && { size "$window"; exit 0; }
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid"
+    code=$?
+    rm -f "$ready"
+    # wezterm start returns once it handed the window to its GUI process.
+    if ((code == 0)); then
+      window=$(find_window)
+      [[ -n $window ]] && { size "$window"; exit 0; }
+      sleep 0.3
+      window=$(find_window)
+      [[ -n $window ]] && { size "$window"; exit 0; }
+    fi
+    echo "the terminal ($terminal) quit before showing a window (exit $code)" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+
+# A slow start: keep looking in the background, and don't hold the caller.
+(
+  for _ in $(seq 65); do
+    window=$(find_window)
+    [[ -n $window ]] && { size "$window"; exit 0; }
+    sleep 0.1
+  done
+  touch "$ready"
+) >/dev/null 2>&1 &
+disown
+exit 0

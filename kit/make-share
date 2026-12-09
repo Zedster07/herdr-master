@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Build /usr/share/herdr-master for the package (v0.12).
+
+  kit/make-share <out-dir> [<protocol.md> <herdr-watch.py>]
+
+Private words and example pairs come from kit/private.json (not committed).
+Without it, or without ../PROTOCOL.md, the generic copies in kit/share/ ship.
+
+Copies master's folder from kit/ (with its skills), the watcher, and a copy of
+PROTOCOL.md with this machine's examples (agent names, people, paths) made
+generic. Then it refuses (exit 1) if any shipped file still holds a personal
+word, a home path that isn't /home/you, or an email address: nothing of the
+user's may ship. PROTOCOL.md and the watcher default to ../ (they live next
+to the repo, where master reads them).
+"""
+import json
+import os
+import re
+import shutil
+import sys
+
+KIT = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(KIT)
+
+# Exact text -> generic text. One that no longer matches stops the build:
+# PROTOCOL.md changed there, so look at the new text and update the pair.
+# This machine's examples in PROTOCOL.md -> generic text, and the words that
+# must never ship (names, places, accounts). They are personal themselves, so
+# they live in kit/private.json, which is not committed. A pair that no longer
+# matches stops the build: PROTOCOL.md changed there, so update the pair.
+PRIVATE = os.path.join(KIT, "private.json")
+_private = json.load(open(PRIVATE, encoding="utf-8")) if os.path.exists(PRIVATE) else None
+if _private is not None and not (_private.get("words") and _private.get("protocol")):
+    sys.exit("make-share: kit/private.json needs non-empty \"words\" and \"protocol\"")
+PROTOCOL = [tuple(p) for p in (_private or {}).get("protocol", [])]
+WORDS = (_private or {}).get("words", [])
+
+# The generic copies that ship from a plain clone (no private.json, no
+# ../PROTOCOL.md): written by a build on the author's machine.
+SHARED = os.path.join(KIT, "share")
+
+# Nothing of the user's: names, places, accounts, home paths, emails.
+PERSONAL = re.compile(
+    "".join(w + "|" for w in WORDS)
+    + r"/home/(?!you\b)[A-Za-z0-9_-]+"
+    r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+",
+    re.IGNORECASE)
+
+
+def personal(text):
+    return sorted({m.group(0) for m in PERSONAL.finditer(text)})
+
+
+def main():
+    if len(sys.argv) not in (2, 4):
+        sys.exit(__doc__)
+    out = sys.argv[1]
+    explicit = len(sys.argv) == 4
+    protocol = sys.argv[2] if explicit else os.path.join(REPO, "..", "PROTOCOL.md")
+    watcher = sys.argv[3] if explicit else os.path.join(REPO, "..", "herdr-watch.py")
+    # The author's machine has the live originals next to the repo and the
+    # private pairs to clean them; anywhere else, ship the generic copies.
+    have_live = os.path.exists(protocol)
+    author = have_live and _private is not None
+    if explicit and not author:
+        sys.exit(f"make-share: {protocol} was named, but it is missing or kit/private.json is")
+    if have_live and _private is None:
+        # The live protocol is here but the pairs to clean it aren't: shipping
+        # the committed copy instead would quietly ship an older protocol.
+        sys.exit("make-share: ../PROTOCOL.md is here but kit/private.json isn't; restore it")
+    if not author:
+        protocol = os.path.join(SHARED, "PROTOCOL.md")
+        watcher = os.path.join(SHARED, "herdr-watch.py")
+
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
+    # The skills are master's project skills (master/.claude/skills/): they
+    # load in master's session only, and nothing goes into ~/.claude.
+    shutil.copytree(os.path.join(KIT, "master"), os.path.join(out, "master"))
+    shutil.copy(watcher, os.path.join(out, "herdr-watch.py"))
+    os.chmod(os.path.join(out, "herdr-watch.py"), 0o755)
+
+    text = open(protocol, encoding="utf-8").read()
+    stale = [old for old, _ in PROTOCOL if old not in text]
+    if stale:
+        print("make-share: PROTOCOL.md changed where these examples were; update kit/make-share:\n  "
+              + "\n  ".join(s[:90] for s in stale), file=sys.stderr)
+        sys.exit(1)
+    for old, new in PROTOCOL:
+        text = text.replace(old, new)
+    with open(os.path.join(out, "PROTOCOL.md"), "w", encoding="utf-8") as f:
+        f.write(text)
+
+    bad = []
+    for root, _, files in os.walk(out):
+        for name in files:
+            path = os.path.join(root, name)
+            found = personal(open(path, encoding="utf-8", errors="replace").read())
+            if found:
+                bad.append(f"{os.path.relpath(path, out)}: {', '.join(found)}")
+    if bad:
+        print("make-share: personal details would ship:\n  " + "\n  ".join(bad), file=sys.stderr)
+        sys.exit(1)
+    if author:
+        # Keep the committed generic copies current (commit the change).
+        os.makedirs(SHARED, exist_ok=True)
+        for name in ("PROTOCOL.md", "herdr-watch.py"):
+            shutil.copy(os.path.join(out, name), os.path.join(SHARED, name))
+    print(f"make-share: {out} is ready")
+
+
+if __name__ == "__main__":
+    main()

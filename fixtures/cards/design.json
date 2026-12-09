@@ -1,0 +1,4 @@
+{"v":1,"agent":"design","label":"🎨 design","pane_id":"wE:p1","topic":"Pricing page","updated_at":"2026-12-03T15:30:00+01:00","seq":5,
+"headline":"Three pricing layouts mocked up","briefing":"- Cards, table, and slider variants in `mockups/pricing/`.\n- Table tests best for comparing plans.","state":"needs_you",
+"questions":[{"id":"q-currency","text":"Which currencies should the page show?","kind":"text","options":[]}],
+"actions":[{"id":"open","label":"Open in herdr"},{"id":"status","label":"Ask for status","message":"status of design"}],"history":[]}

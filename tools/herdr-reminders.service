@@ -1,0 +1,8 @@
+[Unit]
+Description=Herdr Master: remind the user of decisions that stall the agents (PROTOCOL.md section 25)
+
+[Service]
+Type=oneshot
+# herdr and notify-send may live in ~/.local/bin (the user's PATH isn't the unit's).
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/python3 %h/herdr-master/team/reminders.py

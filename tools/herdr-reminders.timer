@@ -1,0 +1,10 @@
+[Unit]
+Description=Herdr Master decision reminders, checked every minute (quiet hours and the interval are in the app's settings)
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

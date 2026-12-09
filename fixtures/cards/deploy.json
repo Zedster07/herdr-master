@@ -1,0 +1,3 @@
+{"v":1,"agent":"deploy","label":"🚀 deploy","pane_id":"wD:p1","topic":"Staging rollout","updated_at":"2026-12-03T16:58:00+01:00","seq":2,
+"headline":"Rolling out build 412 to staging","briefing":"- 3 of 5 nodes updated, health checks green.\n- ETA 6 minutes.","state":"working",
+"questions":[],"actions":[{"id":"open","label":"Open in herdr"},{"id":"status","label":"Ask for status","message":"status of deploy"}],"history":[]}

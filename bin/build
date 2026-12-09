@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+mkdir -p "$ROOT/build"
+cd "$ROOT/build"
+
+qmake6 "$ROOT/herdr-master.pro"
+make -j"$(nproc)"
+
+# The Markdown viewers for links, found beside the app when it
+# isn't installed.
+install -m755 "$ROOT/bin/herdr-master-float" "$ROOT/build/herdr-master-float"
+install -m755 "$ROOT/bin/herdr-master-mdview" "$ROOT/build/herdr-master-mdview"
+
+echo "Built $ROOT/build/herdr-master"

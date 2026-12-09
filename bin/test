@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+mkdir -p "$ROOT/build/tests"
+cd "$ROOT/build/tests"
+# Local-only settings (a real stories folder to test against), not committed.
+[ -f "$ROOT/kit/test.env" ] && { set -a; . "$ROOT/kit/test.env"; set +a; }
+
+qmake6 "$ROOT/tests/herdr-master_tests.pro"
+make -j"$(nproc)"
+QT_QPA_PLATFORM=offscreen ./herdr-master_tests
