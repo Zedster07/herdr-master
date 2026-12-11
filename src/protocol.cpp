@@ -36,6 +36,11 @@ QString startStoryMessage(const QString &story) {
     return "[dashboard] action=start_story story=" + story;
 }
 
+QString freshSessionMessage(const QString &card, const QString &model, bool userPicked, const QString &task) {
+    return actionMessage(card, "fresh_session")
+           + QString(" model=%1 picked=%2 task=%3").arg(model, userPicked ? "user" : "role", quote(task.simplified()));
+}
+
 QString techMessage(const QString &id, const QString &agent, const QString &decision, const QString &note) {
     const QString line = QString(note).replace(QRegularExpression("[\\r\\n\\t]+"), " ").trimmed();
     return QString("[dashboard] tech=%1 agent=%2 decision=%3 note=%4").arg(id, agent, decision, quote(line));

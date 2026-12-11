@@ -31,6 +31,8 @@ public:
     explicit MasterKeeper(const Config &config, QObject *parent = nullptr);
 
     void setEnabled(bool on) { m_enabled = on; }
+    // Where master's model comes from (PROTOCOL.md 28).
+    void setTeamFile(const QString &file) { m_teamFile = file; }
     // First run (v0.12): with no session of master's to resume at all, start
     // a new claude in `cwd` with `prompt` instead. Only set up by the app's
     // first-run setup, never for an existing install.
@@ -103,6 +105,7 @@ private:
     QTimer m_grace;
     QString m_state;
     QString m_freshCwd, m_freshPrompt;
+    QString m_teamFile;
     bool m_freshReady = false;
     void startFresh(const QString &pane);
     // Written when the app first started master in its own folder.

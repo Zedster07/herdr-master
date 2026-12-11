@@ -308,6 +308,15 @@ Rectangle {
             }
             ChoiceButton {
                 visible: !root.gone && !root.isMaster
+                text: qsTr("New task")
+                implicitHeight: 24
+                enabled: root.busy === ""
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("New task (fresh session): %1 hands off, then starts again without its old conversation").arg(root.card.agent)
+                onClicked: win.askFresh(root.card.agent, root.card.label)
+            }
+            ChoiceButton {
+                visible: !root.gone && !root.isMaster
                 text: "✕"
                 implicitWidth: 26
                 implicitHeight: 24

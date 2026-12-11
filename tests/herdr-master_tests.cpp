@@ -5,6 +5,8 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QLocalServer>
+#include <QDirIterator>
+#include "models.h"
 #include <QTextDocument>
 #include <QTextList>
 #include <QRegularExpression>
@@ -391,6 +393,164 @@ class HerdrMasterTests : public QObject {
     Q_OBJECT
 
 private slots:
+    // v0.22: which model an agent starts with. The C++ and the shipped
+    // agent-model.py must give the same answers.
+    void modelsFollowTheRoleAndNeverFable()
+    {
+        QTemporaryDir dir;
+        const QString team = dir.filePath("team.json");
+        write(team, R"({"v":1,"model_policy":{"default":"fable","never_auto":[]},"roles":[
+            {"id":"a","title":"A","agent":"web","model":"sonnet"},
+            {"id":"b","title":"B","agent":"scout","model":"Haiku"},
+            {"id":"c","title":"C","agent":"greedy","model":"fable"},
+            {"id":"d","title":"D","agent":"typo","model":"sonet"},
+            {"id":"e","title":"E","agent":"plain"}]})");
+        const QList<QPair<QString, QString>> expected = {
+            {"web", "sonnet"}, {"scout", "haiku"}, {"greedy", "opus"}, {"typo", "opus"},
+            {"plain", "opus"}, {"nobody", "opus"}};
+        const QString script = QStringLiteral(SRCDIR "/../kit/master/agent-model.py");
+        auto python = [&](const QStringList &args, int *code = nullptr) {
+            QProcess p;
+            p.start("python3", QStringList{script, "--team", team} + args);
+            p.waitForFinished(15000);
+            if (code)
+                *code = p.exitCode();
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+        for (const auto &[agent, model] : expected) {
+            QCOMPARE(Models::forAgent(team, agent), model);
+            QCOMPARE(python({agent}), model);
+            QCOMPARE(Models::forAgent(team, agent, true), QString("opus"));
+            QCOMPARE(python({agent, "--risky"}), QString("opus"));
+        }
+        QCOMPARE(Models::forAgent({}, "web"), QString("opus"));
+        QCOMPARE(Models::forAgent(dir.filePath("none.json"), "web"), QString("opus"));
+        write(dir.filePath("broken.json"), "{");
+        QCOMPARE(Models::forAgent(dir.filePath("broken.json"), "web"), QString("opus"));
+        // Fable only when the user says so.
+        QCOMPARE(python({"web", "--user-picked", "fable"}), QString("fable"));
+        int code = 0;
+        QCOMPARE(python({"web", "--user-picked", "gpt"}, &code), QString());
+        QCOMPARE(code, 2);
+        QVERIFY(Models::userMayPick("fable"));
+        QVERIFY(!Models::userMayPick("gpt"));
+        // The shipped template: every role has a model, none of them Fable.
+        QFile f(QStringLiteral(SRCDIR "/../kit/master/team-template/team.json"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonArray roles = QJsonDocument::fromJson(f.readAll()).object()["roles"].toArray();
+        QVERIFY(!roles.isEmpty());
+        for (const auto &r : roles)
+            QVERIFY(QStringList({"opus", "sonnet", "haiku"}).contains(r.toObject()["model"].toString()));
+    }
+
+    // No way to start an agent gives --continue or Fable by itself, and the
+    // app has only one place that builds `agent start`.
+    void noStartPathContinuesOrPicksFable()
+    {
+        QTemporaryDir dir;
+        const QString team = dir.filePath("team.json");
+        write(team, R"({"model_policy":{"default":"fable"},"roles":[{"id":"a","title":"A","agent":"a","model":"fable"}]})");
+        for (const QString &session : {QString(), QString("sid")})
+            for (const QString &prompt : {QString(), QString("hello")}) {
+                const QStringList args = Models::startArgs(team, "a", "claude", "w1:p1", session, prompt);
+                QVERIFY(!args.contains("--continue") && !args.contains("-c") && !args.contains("fable"));
+                QCOMPARE(args.value(args.indexOf("--model") + 1), QString("opus"));
+                QCOMPARE(args.contains("--resume"), !session.isEmpty());
+            }
+        QDirIterator it(QStringLiteral(SRCDIR "/../src"), {"*.cpp", "*.h", "*.qml"}, QDir::Files);
+        int builders = 0;
+        while (it.hasNext()) {
+            QFile f(it.next());
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QString text = QString::fromUtf8(f.readAll());
+            QVERIFY2(!text.contains("\"--continue\""), qPrintable(f.fileName()));
+            QVERIFY2(!text.contains("\"/model"), qPrintable(f.fileName()));
+            builders += text.count(QRegularExpression("\"agent\",\\s*\"start\""));
+        }
+        QCOMPARE(builders, 1);
+    }
+
+    // The user's Claude Code settings (their default model) are left alone by
+    // starting fresh and by asking master for agents, Fable included.
+    void startingAgentsLeavesClaudeSettingsAlone()
+    {
+        QTemporaryDir dir;
+        const QByteArray settings = "{\n  \"model\": \"opus[1m]\",\n  \"theme\": \"dark\"\n}\n";
+        write(dir.filePath("settings-claude.json"), settings);
+        write(dir.filePath("closed.json"), R"([{"agent":"alpha","label":"alpha","kind":"claude","cwd":"/work/x",
+            "session_id":"sid-1","closed_at":"2026-01-02T10:00:00+01:00"}])");
+        BackendConfig config{dir.path(), "test-pane", fakeSessionHerdr(dir.path()), dir.filePath("no.sock"),
+                             "wl-paste", dir.filePath("sessions")};
+        config.claudeSettings = dir.filePath("settings-claude.json");
+        Backend backend(config);
+        backend.start();
+        QSignalSpy resumed(backend.sessions(), &Sessions::startedFresh);
+        QVERIFY(backend.startFreshSession("sid-1"));
+        QTRY_COMPARE(resumed.size(), 1);
+        QVERIFY(callLines(dir.path()).contains("agent|start|alpha|--kind|claude|--pane|w8:p1|--timeout|120000|--|--model|opus"));
+        // The old conversation is still there to resume.
+        QCOMPARE(backend.sessions()->entries().size(), 1);
+
+        QVERIFY(!backend.requestNewAgent("x", "", "gpt"));
+        QVERIFY(backend.requestNewAgent("x", "", "fable"));
+        QVERIFY(backend.requestNewAgent("y", ""));
+        QStringList asked;
+        for (const auto &line : lines(dir.filePath("outbox.jsonl")))
+            if (line["message"].toString().contains("new agent"))
+                asked << line["message"].toString();
+        QCOMPARE(asked, QStringList({"[dashboard] general: new agent: x in ~ [model: fable, picked by the user]",
+                                     "[dashboard] general: new agent: y in ~"}));
+        QFile f(dir.filePath("settings-claude.json"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), settings);
+    }
+
+    // New task (fresh session): refused with the reason while the agent works
+    // or holds a lock.
+    void freshSessionIsRefusedWhileBusy()
+    {
+        QTemporaryDir dir;
+        auto topology = [&](const QString &status) {
+            write(dir.filePath("topology.json"), QJsonDocument(QJsonObject{
+                {"workspaces", QJsonArray{QJsonObject{{"workspace_id", "w1"}, {"label", "web"}}}},
+                {"panes", QJsonArray{QJsonObject{{"pane_id", "w1:p1"}, {"workspace_id", "w1"}, {"cwd", "/"}, {"agent", "claude"}, {"agent_status", status}}}},
+                {"agents", QJsonArray{QJsonObject{{"name", "web"}, {"pane_id", "w1:p1"}, {"agent_status", status}}}}}).toJson());
+        };
+        topology("working");
+        QLocalServer server;
+        QVERIFY(server.listen(dir.filePath("herdr.sock")));
+        BackendConfig config{dir.path(), "test-pane", fakeTopologyHerdr(dir.path()), dir.filePath("herdr.sock")};
+        config.claudeSessions = dir.filePath("claude-sessions");
+        config.claudeProjects = dir.filePath("projects");
+        {
+            Backend backend(config);
+            QVERIFY(backend.freshSessionBlocker("web").contains("herdr"));
+            backend.start();
+            QTRY_VERIFY(backend.herdrAvailable());
+            QTRY_VERIFY(backend.freshSessionBlocker("web").contains("working"));
+            QVERIFY(!backend.requestFreshSession("web", "next thing"));
+            QVERIFY(!backend.freshSessionBlocker("master").isEmpty());
+        }
+        topology("idle");
+        write(dir.filePath("locks.json"), QString(R"([{"id":"s","owner":"web","what":"staging deploy","until":"%1"}])")
+                                              .arg(QDateTime::currentDateTime().addSecs(600).toString(Qt::ISODate)).toUtf8());
+        {
+            Backend backend(config);
+            backend.start();
+            QTRY_VERIFY(backend.herdrAvailable());
+            QTRY_VERIFY(backend.freshSessionBlocker("web").contains("staging deploy"));
+            QVERIFY(!backend.requestFreshSession("web", "next thing"));
+            QFile::remove(dir.filePath("locks.json"));
+            backend.locks()->reload();
+            QTRY_COMPARE(backend.freshSessionBlocker("web"), QString());
+            QVERIFY(backend.requestFreshSession("web", "next\nthing"));
+        }
+        const auto out = lines(dir.filePath("outbox.jsonl"));
+        QCOMPARE(out.size(), 1);
+        QCOMPARE(out[0]["message"].toString(),
+                 QString("[dashboard] card=web action=fresh_session model=opus picked=role task=\"next thing\""));
+    }
+
     // v0.20: the statusLine edit keeps everything else in settings.json,
     // byte for byte, and undoing it gives the same file back.
     void weeklyStatusLineEdit()
@@ -2143,7 +2303,7 @@ private slots:
         const QStringList calls = callLines(dir.path());
         QCOMPARE(calls[0], QString("workspace|create|--cwd|/work/x|--label|🅰 alpha|--no-focus"));
         QCOMPARE(calls[1], QString("tab|rename|w8:t1|🅰 alpha"));
-        QCOMPARE(calls[2], QString("agent|start|alpha|--kind|claude|--pane|w8:p1|--timeout|120000|--|--resume|sid-1"));
+        QCOMPARE(calls[2], QString("agent|start|alpha|--kind|claude|--pane|w8:p1|--timeout|120000|--|--model|opus|--resume|sid-1"));
 
         QCOMPARE(backend.closedSessions().size(), 0);
         QCOMPARE(backend.cards()->rowCount(), 1);
@@ -2355,7 +2515,7 @@ private slots:
 
         const QStringList calls = callLines(dir.path());
         QVERIFY(calls.contains("pane|run|wE:p1|cd '" + folder + "'"));
-        QVERIFY(calls.contains("agent|start|customer-app|--kind|claude|--pane|wE:p1|--timeout|120000|--|--resume|sid-9"));
+        QVERIFY(calls.contains("agent|start|customer-app|--kind|claude|--pane|wE:p1|--timeout|120000|--|--model|opus|--resume|sid-9"));
         QVERIFY(!calls.join('\n').contains("split"));
 
         // The provisional card is there at once, and the workspace is gone
@@ -2400,7 +2560,7 @@ private slots:
         QCOMPARE(started[0][2].toString(), QString());
         const QStringList calls = callLines(dir.path());
         QVERIFY(calls.contains("pane|split|wK:p1|--direction|right|--cwd|" + folder));
-        QCOMPARE(calls.last(), QString("agent|start|home-2|--kind|claude|--pane|wK:p9|--timeout|120000"));
+        QCOMPARE(calls.last(), QString("agent|start|home-2|--kind|claude|--pane|wK:p9|--timeout|120000|--|--model|opus"));
         QCOMPARE(Protocol::startMessage("home-2", "", "wK"), QString("[dashboard] card=home-2 action=started workspace=wK"));
     }
 
@@ -3351,7 +3511,7 @@ private slots:
             QTRY_COMPARE(resumed.size(), 1);
             const QString calls = keeperCalls(d).join(";");
             QVERIFY(!calls.contains("workspace create"));
-            QVERIFY(calls.contains("agent start master --kind claude --pane wQ:p1 --timeout 120000 -- --resume sid-seen"));
+            QVERIFY(calls.contains("agent start master --kind claude --pane wQ:p1 --timeout 120000 -- --model opus --resume sid-seen"));
         }
 
         // Starting fails: the new workspace is closed, the reason shown, and
@@ -3556,7 +3716,7 @@ private slots:
         QCOMPARE(resumed.size(), 0);
         const QString calls = keeperCalls(d).join(";");
         QVERIFY2(calls.contains("workspace create --cwd " + d + "/masterdir --label 🎩 master --no-focus"), qPrintable(calls));
-        QVERIFY(calls.contains("agent start master --kind claude --pane w9:p1 --timeout 120000 -- Load the herdr-master skill."));
+        QVERIFY(calls.contains("agent start master --kind claude --pane w9:p1 --timeout 120000 -- --model opus Load the herdr-master skill."));
         QVERIFY(QFileInfo(d + "/masterdir").isDir());
         QVERIFY(keeper.state().isEmpty());
 
@@ -3573,7 +3733,7 @@ private slots:
         keeper.setOutage(0);
         keeper.setTopology(true, {}, none, none);
         QTRY_COMPARE(resumed.size(), 1);
-        QVERIFY(keeperCalls(d).join(";").contains("-- --resume sid-1"));
+        QVERIFY(keeperCalls(d).join(";").contains("-- --model opus --resume sid-1"));
         QCOMPARE(started.size(), 1);
     }
 
@@ -3842,16 +4002,16 @@ private slots:
             keeper.setTopology(true, {}, none, none);
             QTRY_VERIFY(keeper.state().contains("Could not resume"));
             QVERIFY(keeper.state().contains("closed again"));
-            const int starts = keeperCalls(d).count("agent start master --kind claude --pane w9:p1 --timeout 120000 -- --resume sid-live");
+            const int starts = keeperCalls(d).count("agent start master --kind claude --pane w9:p1 --timeout 120000 -- --model opus --resume sid-live");
             QCOMPARE(starts, 1);
             keeper.setTopology(false, {}, none, none);
             keeper.setTopology(true, {}, none, none);
             QTest::qWait(200);
-            QCOMPARE(keeperCalls(d).count("agent start master --kind claude --pane w9:p1 --timeout 120000 -- --resume sid-live"), 1);
+            QCOMPARE(keeperCalls(d).count("agent start master --kind claude --pane w9:p1 --timeout 120000 -- --model opus --resume sid-live"), 1);
             keeper.setTopology(false, {}, none, none);
             QTest::qWait(400);
             keeper.setTopology(true, {}, none, none);
-            QTRY_COMPARE(keeperCalls(d).count("agent start master --kind claude --pane w9:p1 --timeout 120000 -- --resume sid-live"), 2);
+            QTRY_COMPARE(keeperCalls(d).count("agent start master --kind claude --pane w9:p1 --timeout 120000 -- --model opus --resume sid-live"), 2);
         }
     }
 
@@ -4122,7 +4282,7 @@ private slots:
         const QString calls = keeperCalls(d).join(";");
         QVERIFY(calls.contains("workspace create --cwd / --label 🎩 master --no-focus"));
         QVERIFY(calls.contains("tab rename w9:t1 🎩 master"));
-        QVERIFY(calls.contains("-- --resume sid-7"));
+        QVERIFY(calls.contains("-- --model opus --resume sid-7"));
         QTRY_VERIFY([&] {
             for (const auto &o : lines(d + "/outbox.jsonl"))
                 if (o["message"].toString() == "[dashboard] action=master_resumed")

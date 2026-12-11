@@ -30,5 +30,9 @@
   "%n background tasks are running. Closing will stop them:": {
     "one": "A background task is running. Closing will stop it:",
     "other": "%n background tasks are running. Closing will stop them:"
+  },
+  "%1 has %n background task(s) running.": {
+    "one": "%1 has %n background task running.",
+    "other": "%1 has %n background tasks running."
   }
 }

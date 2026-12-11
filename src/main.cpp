@@ -47,7 +47,7 @@ int main(int argc, char *argv[]) {
     }
     QGuiApplication app(argc, argv);
     app.setApplicationName("herdr-master");
-    app.setApplicationVersion("0.21.0");
+    app.setApplicationVersion("0.22.0");
 
     // Matches the window to herdr-master.desktop, so the compositor (Wayland
     // app_id) and the launcher pick up the installed icon.

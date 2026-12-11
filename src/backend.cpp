@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "models.h"
 #include "herdrrun.h"
 
 #include <QRegularExpression>
@@ -34,7 +35,8 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
           config.program,
           config.claudeProjects.isEmpty() ? QDir::homePath() + "/.claude/projects" : config.claudeProjects,
           config.claudeSessions.isEmpty() ? QDir::homePath() + "/.claude/sessions" : config.claudeSessions,
-          config.herdrSession.isEmpty() ? QDir::homePath() + "/.config/herdr/session.json" : config.herdrSession}),
+          config.herdrSession.isEmpty() ? QDir::homePath() + "/.config/herdr/session.json" : config.herdrSession,
+          config.teamFile}),
       m_background(config.program) {
     connect(&m_outbox, &Outbox::changed, this, [this] {
         ++m_revision;
@@ -67,6 +69,15 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
         m_herdr.refresh();
         emit notice(tr("Resumed %1").arg(agent));
     });
+    connect(&m_sessions, &Sessions::startedFresh, this, [this](const QString &agent) {
+        OutboxEntry entry;
+        entry.card = agent;
+        entry.message = Protocol::actionMessage(agent, "started_fresh");
+        if (m_outbox.enqueue(entry).isEmpty())
+            emit notice(tr("%1 couldn't be told: %2").arg(m_config.target, m_outbox.appendError()));
+        m_herdr.refresh();
+        emit notice(tr("Started %1 fresh").arg(agent));
+    });
     connect(&m_sessions, &Sessions::failed, this, [this](const QString &, const QString &message) {
         emit notice(message);
     });
@@ -91,6 +102,8 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
     connect(&m_opener, &Opener::notice, this, &Backend::notice);
     m_cards.setLabels(m_labels.all());
     m_keeper.setEnabled(m_config.resumeMaster);
+    m_keeper.setTeamFile(m_config.teamFile);
+    m_sessions.setTeamFile(m_config.teamFile);
     // A new user's first master (v0.12): started fresh in its own folder
     // once Claude Code is logged in and trusts that folder.
     if (m_setup.active()) {
@@ -823,7 +836,66 @@ bool Backend::folderExists(const QString &folder) const {
     return QDir::isAbsolutePath(path) && QFileInfo(path).isDir();
 }
 
-bool Backend::requestNewAgent(const QString &job, const QString &folder) {
+QString Backend::roleModel(const QString &agent) const {
+    return Models::forAgent(m_config.teamFile, agent);
+}
+
+QString Backend::freshSessionBlocker(const QString &agent) const {
+    if (agent.isEmpty() || agent == "master" || agent == m_config.target)
+        return tr("%1 can't be restarted from a card.").arg(agent);
+    if (!m_herdr.available())
+        return tr("herdr can't be reached, so it isn't known what %1 is doing.").arg(agent);
+    if (!m_sessions.busy(agent).isEmpty())
+        return tr("%1 is being closed or started right now.").arg(agent);
+    const QString status = m_herdr.agents().value(agent);
+    if (!m_herdr.agents().contains(agent))
+        return tr("%1 isn't running.").arg(agent);
+    if (status == "working")
+        return tr("%1 is working. Wait until it is done.").arg(agent);
+    if (status == "blocked")
+        return tr("%1 is waiting at a prompt. Answer it first.").arg(agent);
+    if (status != "idle" && status != "done")
+        return tr("herdr doesn't say what %1 is doing.").arg(agent);
+    // Locks that can't be read might be this agent's.
+    if (!m_locks.error().isEmpty())
+        return tr("The locks can't be read: %1").arg(m_locks.error());
+    for (const auto &l : m_locks.locks()) {
+        const QVariantMap lock = l.toMap();
+        if (!lock["expired"].toBool() && lock["owner"].toString().compare(agent, Qt::CaseInsensitive) == 0)
+            return tr("%1 holds a lock: %2").arg(agent, lock["what"].toString());
+    }
+    // No answer is not "none running".
+    if (!m_background.known(agent))
+        return tr("Its background tasks haven't been checked yet. Try again in a moment.");
+    if (const int n = m_background.counts().value(agent); n > 0)
+        return tr("%1 has %n background task(s) running.", "", n).arg(agent);
+    return {};
+}
+
+bool Backend::requestFreshSession(const QString &agent, const QString &task, const QString &model) {
+    const QString what = task.simplified();
+    if (what.isEmpty() || (!model.isEmpty() && !Models::userMayPick(model)))
+        return false;
+    // Looked at again now: the dialog may have been open a while.
+    if (const QString why = freshSessionBlocker(agent); !why.isEmpty()) {
+        emit notice(why);
+        return false;
+    }
+    OutboxEntry entry;
+    entry.text = "fresh session for " + agent + ": " + what;
+    entry.message = Protocol::freshSessionMessage(agent, model.isEmpty() ? roleModel(agent) : model,
+                                                  !model.isEmpty(), what);
+    if (m_outbox.enqueue(entry).isEmpty()) {
+        emit notice(tr("The request couldn't be queued: %1").arg(m_outbox.appendError()));
+        return false;
+    }
+    emit notice(tr("Queued for %1: a fresh session for %2").arg(m_config.target, agent));
+    return true;
+}
+
+bool Backend::requestNewAgent(const QString &job, const QString &folder, const QString &model) {
+    if (!model.isEmpty() && !Models::userMayPick(model))
+        return false;
     // One line each, as master reads it.
     const QString what = job.simplified();
     // One line for master: no line breaks or other control characters.
@@ -838,6 +910,8 @@ bool Backend::requestNewAgent(const QString &job, const QString &folder) {
     }
     OutboxEntry entry;
     entry.text = "new agent: " + what + " in " + where;
+    if (!model.isEmpty())
+        entry.text += " [model: " + model + ", picked by the user]";
     entry.message = Protocol::generalMessage(entry.text);
     if (m_outbox.enqueue(entry).isEmpty()) {
         emit notice(tr("The request couldn't be queued: %1").arg(m_outbox.appendError()));
@@ -1379,12 +1453,20 @@ bool Backend::resumeSession(const QString &sessionId) {
     return m_sessions.resume(sessionId);
 }
 
+bool Backend::startFreshSession(const QString &sessionId) {
+    for (const auto &s : m_sessions.visible())
+        if (s.sessionId == sessionId)
+            return m_sessions.startFresh(sessionId, m_labels.get(s.agent));
+    return false;
+}
+
 QVariantList Backend::closedSessions() const {
     QVariantList list;
     for (const auto &s : m_sessions.visible())
         list << QVariantMap{{"agent", s.agent},     {"label", s.label},         {"topic", s.topic},
                             {"headline", s.headline}, {"cwd", s.cwd},           {"sessionId", s.sessionId},
-                            {"closedAt", s.closedAt}, {"error", s.error},       {"busy", m_sessions.busy(s.agent)}};
+                            {"closedAt", s.closedAt}, {"error", s.error},       {"busy", m_sessions.busy(s.agent)},
+                            {"done", m_cards.card(s.agent).value("state").toString() == "done"}};
     return list;
 }
 

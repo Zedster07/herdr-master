@@ -266,6 +266,8 @@ public:
     // "closing", "resuming" or "".
     Q_INVOKABLE QString sessionBusy(const QString &agent) const { return m_sessions.busy(agent); }
     QVariantList closedSessions() const;
+    // A closed agent started anew, without its old conversation.
+    Q_INVOKABLE bool startFreshSession(const QString &sessionId);
     int sessionsRevision() const { return m_sessionsRevision; }
     Sessions *sessions() { return &m_sessions; }
 
@@ -368,7 +370,15 @@ public:
     QString messageFromPhone(const QString &device, const QString &text);
     // New agent (v0.9): asks master, which names and starts it:
     // `[dashboard] general: new agent: <job> in <folder>`.
-    Q_INVOKABLE bool requestNewAgent(const QString &job, const QString &folder);
+    // `model` is "" (the role's model) or what the user picked in the dialog;
+    // only that way can an agent be asked onto Fable (PROTOCOL.md 28).
+    Q_INVOKABLE bool requestNewAgent(const QString &job, const QString &folder, const QString &model = {});
+    // The model an agent's role gives it.
+    Q_INVOKABLE QString roleModel(const QString &agent) const;
+    // Why `agent` can't be given a fresh session now, or "".
+    Q_INVOKABLE QString freshSessionBlocker(const QString &agent) const;
+    // Asks master to hand off, exit and start the agent anew with `task`.
+    Q_INVOKABLE bool requestFreshSession(const QString &agent, const QString &task, const QString &model = {});
     Q_INVOKABLE bool folderExists(const QString &folder) const;
     bool eventFilter(QObject *watched, QEvent *event) override;
     Notifier *notifier() { return &m_notifier; }

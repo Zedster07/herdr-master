@@ -1,4 +1,5 @@
 #include "workspaces.h"
+#include "models.h"
 
 #include <QDir>
 #include <QFile>
@@ -550,9 +551,7 @@ void Workspaces::prepare(Start s, const QString &cwd) {
 }
 
 void Workspaces::launch(Start s) {
-    QStringList args{"agent", "start", s.agent, "--kind", "claude", "--pane", s.pane, "--timeout", "120000"};
-    if (!s.session.isEmpty())
-        args << "--" << "--resume" << s.session;
+    const QStringList args = Models::startArgs(m_config.teamFile, s.agent, "claude", s.pane, s.session);
     run(args, 130000, [this, s](bool ok, const QJsonObject &, const QString &error) {
         if (!ok) {
             abort(s, error);

@@ -21,6 +21,8 @@ QString actionMessage(const QString &card, const QString &action);
 QString masterResumedMessage();
 // Stories (v0.11): [dashboard] action=start_story story=S-0042
 QString startStoryMessage(const QString &story);
+// Fresh session (v0.22): [dashboard] card=<a> action=fresh_session model=<m> picked=role|user task="..."
+QString freshSessionMessage(const QString &card, const QString &model, bool userPicked, const QString &task);
 // Tech watch (v0.14): the user's decision on a request, after techwatch.py
 // recorded it: [dashboard] tech=T-0001 agent=bugfix decision=approve note="..."
 // (note always present, one line).

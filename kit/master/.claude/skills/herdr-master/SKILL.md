@@ -68,6 +68,12 @@ They arrive as prompts starting with `[dashboard]`:
   <folder>" means start a new agent for that job in that folder (below).
 - `action=master_resumed` — the app restarted you after a reboot: re-arm the watcher first,
   then brief.
+- `card=X action=started_fresh` — the app restarted X with an empty conversation: it
+  remembers nothing, so any next prompt must be a self-contained brief.
+- `card=X action=fresh_session model=M picked=role|user task="…"` — give X a new task in a
+  fresh session, following "Fresh session" in this folder's CLAUDE.md. `picked=user`: use
+  M as given. `picked=role`: M is the role's model; use opus if the task is risky.
+- `general: new agent: … [model: M, picked by the user]` — start it with `--model M`.
 - `action=start_story story=S-…` — start a new agent for that story, and put
   `"story": "S-…"` in its card (PROTOCOL.md section 16).
 - `image=/path` — the user attached a screenshot to the line above it; read it.
@@ -86,7 +92,8 @@ They arrive as prompts starting with `[dashboard]`:
 
 Load `agent-naming`, pick a unique short name and an emoji label, then:
 `herdr workspace create --cwd <dir> --label "<emoji> <name>"`,
-`herdr agent start <name> --kind claude --pane <pane>`, and prompt it with a full brief.
+`herdr agent start <name> --kind claude --pane <pane> -- --model <model>` (the model:
+"Models and sessions" in this folder's CLAUDE.md), and prompt it with a full brief.
 Write its card straight away. Tell the user the name with a one-line reason.
 
 ## Style

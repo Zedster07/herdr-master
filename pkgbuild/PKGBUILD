@@ -1,5 +1,5 @@
 pkgname=herdr-master
-pkgver=0.21.0
+pkgver=0.22.0
 pkgrel=1
 pkgdesc="One card per herdr agent: read master's briefings and answer its questions"
 arch=('x86_64' 'aarch64')

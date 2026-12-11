@@ -189,6 +189,16 @@ Nothing leaves the PC, and the app asks no server for usage. PROTOCOL.md section
 
 After 10 minutes without input in the app, or after the machine slept, the next key press or click brings one card at the top: what finished, what's waiting for you (click a line to go there) and what failed (an agent gone from herdr without being closed here, master not coming back, a delivery that failed, a close that didn't go through) since you left. Dismiss removes it. Nothing happened: no card.
 
+## Models and fresh sessions
+
+Every agent the app starts gets `--model`: its role's `"model"` in team.json (`opus`, `sonnet` or `haiku`), and `opus` when there is no team, no role, or anything else, Fable included. The app never uses `/model` and never writes the model in Claude Code's settings. It resumes only by exact session id, never `--continue`.
+
+- **New agent** has a model picker, on the role's model unless you change it. Fable is used only when you pick it there.
+- **New task** on a card (fresh session) is refused while the agent works, waits at a prompt, holds a lock or runs background tasks, and says why. Otherwise master is asked to have it hand off, exit it and start it again with only the new task.
+- **Start fresh** on a closed session starts that agent without its old conversation (the old one stays in the list).
+
+Rules for master and the resolver (`agent-model.py`) ship in `kit/master/`; PROTOCOL.md section 28.
+
 ## New agent
 
 **+ New agent** in the header (Ctrl+N) asks for a job and a folder and sends master `[dashboard] general: new agent: <job> in <folder>` (PROTOCOL.md section 14). Master names the agent and starts it; the app starts nothing itself. An empty folder means your home; a folder that doesn't exist can't be sent.

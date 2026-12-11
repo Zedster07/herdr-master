@@ -1,0 +1,123 @@
+{
+  "v": 1,
+  "model_policy": {
+    "default": "opus",
+    "never_auto": [
+      "fable"
+    ]
+  },
+  "roles": [
+    {
+      "id": "chief-of-staff",
+      "emoji": "🎩",
+      "title": "Chief of Staff / Project Manager",
+      "dept": "Leadership",
+      "agent": "master",
+      "model": "opus"
+    },
+    {
+      "id": "product-manager",
+      "emoji": "🧭",
+      "title": "Product Manager",
+      "dept": "Product",
+      "agent": null,
+      "model": "sonnet"
+    },
+    {
+      "id": "tech-lead",
+      "emoji": "🏛️",
+      "title": "Tech Lead / Architect",
+      "dept": "Engineering",
+      "agent": null,
+      "model": "opus"
+    },
+    {
+      "id": "backend-dev",
+      "emoji": "⚙️",
+      "title": "Backend Developer",
+      "dept": "Engineering",
+      "agent": null,
+      "model": "opus"
+    },
+    {
+      "id": "frontend-dev",
+      "emoji": "🖥️",
+      "title": "Frontend Developer",
+      "dept": "Engineering",
+      "agent": null,
+      "model": "sonnet"
+    },
+    {
+      "id": "mobile-dev",
+      "emoji": "📱",
+      "title": "Mobile Developer",
+      "dept": "Engineering",
+      "agent": null,
+      "model": "sonnet"
+    },
+    {
+      "id": "bug-fixer",
+      "emoji": "🐞",
+      "title": "Bug Fixer",
+      "dept": "Engineering",
+      "agent": null,
+      "model": "opus"
+    },
+    {
+      "id": "code-reviewer",
+      "emoji": "🔍",
+      "title": "Code Reviewer",
+      "dept": "Quality",
+      "agent": null,
+      "model": "opus"
+    },
+    {
+      "id": "qa-e2e",
+      "emoji": "🎯",
+      "title": "QA Engineer",
+      "dept": "Quality",
+      "agent": null,
+      "model": "sonnet"
+    },
+    {
+      "id": "devops",
+      "emoji": "🚢",
+      "title": "DevOps Engineer",
+      "dept": "Operations",
+      "agent": null,
+      "model": "opus"
+    },
+    {
+      "id": "security",
+      "emoji": "🛡️",
+      "title": "Security Engineer",
+      "dept": "Operations",
+      "agent": null,
+      "model": "opus"
+    },
+    {
+      "id": "tech-writer",
+      "emoji": "📝",
+      "title": "Technical Writer",
+      "dept": "Product",
+      "agent": null,
+      "model": "sonnet"
+    },
+    {
+      "id": "legal",
+      "emoji": "⚖️",
+      "title": "Legal",
+      "dept": "Business",
+      "agent": null,
+      "model": "opus"
+    },
+    {
+      "id": "opportunity-scout",
+      "emoji": "🔭",
+      "title": "Opportunity Scout",
+      "dept": "Business",
+      "agent": null,
+      "model": "haiku"
+    }
+  ]
+}

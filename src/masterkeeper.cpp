@@ -1,4 +1,5 @@
 #include "masterkeeper.h"
+#include "models.h"
 
 #include "herdrrun.h"
 #include "sessions.h"
@@ -349,8 +350,7 @@ void MasterKeeper::resumeIn(const QString &pane, const QString &) {
 
     auto start = [=](const QString &target, const QString &created) {
         HerdrRun::run(this, m_config.program,
-                      {"agent", "start", m_config.agent, "--kind", "claude", "--pane", target, "--timeout", "120000",
-                       "--", "--resume", session},
+                      Models::startArgs(m_teamFile, m_config.agent, "claude", target, session),
                       130000, [=](bool ok, const QJsonObject &, const QString &error, const QByteArray &) {
             if (!ok)
                 return fail(tr("Could not resume %1 (session %2): %3%4")
@@ -387,8 +387,7 @@ void MasterKeeper::startFresh(const QString &pane) {
     emit notice(tr("Starting %1 for the first time…").arg(m_config.agent));
     auto start = [=](const QString &target, const QString &created) {
         HerdrRun::run(this, m_config.program,
-                      {"agent", "start", m_config.agent, "--kind", "claude", "--pane", target, "--timeout", "120000",
-                       "--", m_freshPrompt},
+                      Models::startArgs(m_teamFile, m_config.agent, "claude", target, {}, m_freshPrompt),
                       130000, [=](bool ok, const QJsonObject &, const QString &error, const QByteArray &) {
             if (!ok)
                 return fail(tr("Could not start %1: %2%3. If Claude Code is still asking something (login, "

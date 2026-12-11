@@ -62,6 +62,12 @@ public:
     // Starts resuming a registry entry. Ends with resumed() or failed().
     // `label`, if given, names the new workspace (a title the user set since).
     bool resume(const QString &sessionId, const QString &label = {});
+    // The same, without its old conversation (its task is done): a new
+    // session in the same folder. The entry stays, so the old one can still
+    // be resumed once this agent is closed.
+    bool startFresh(const QString &sessionId, const QString &label = {});
+    // Where role models come from (PROTOCOL.md 28).
+    void setTeamFile(const QString &file) { m_teamFile = file; }
     // "closing", "resuming" or "".
     QString busy(const QString &agent) const { return m_busy.value(agent); }
 
@@ -73,6 +79,8 @@ signals:
     void changed();
     void closed(const QString &agent);
     void resumed(const QString &agent);
+    // startFresh() worked: a new conversation, not the old one.
+    void startedFresh(const QString &agent);
     void failed(const QString &agent, const QString &message);
     // Claude didn't exit: the registry entry is gone again, the agent is open.
     void closeFailed(const QString &agent, const QString &message);
@@ -86,6 +94,8 @@ private:
                      std::function<void(Exit)> done);
     void undoClose(const QString &agent, const QString &sessionId, const QString &message);
     void fail(const QString &agent, const QString &message);
+    bool open(const QString &sessionId, const QString &label, bool fresh);
+    QString m_teamFile;
 
     QString m_path;
     QString m_program;

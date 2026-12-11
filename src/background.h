@@ -2,6 +2,7 @@
 
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QStringList>
@@ -39,6 +40,8 @@ public:
     void setAgents(const QHash<QString, QString> &panes);
     QStringList shells(const QString &agent) const { return m_shells.value(agent); }
     QHash<QString, int> counts() const;
+    // Whether the last look at this agent got an answer.
+    bool known(const QString &agent) const { return m_known.contains(agent); }
     void scanNow();
     void setDelays(int soon, int repeat);
 
@@ -50,6 +53,7 @@ private:
     QString m_procRoot;
     QHash<QString, QString> m_panes;
     QHash<QString, QStringList> m_shells;
+    QSet<QString> m_known;
     QTimer m_soon;
     QTimer m_repeat;
     int m_generation = 0;

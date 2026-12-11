@@ -39,6 +39,7 @@ public:
         QString projectsDir;        // ~/.claude/projects
         QString claudeSessionsDir;  // ~/.claude/sessions
         QString herdrSessionFile;   // ~/.config/herdr/session.json (read only)
+        QString teamFile;           // team.json, for role models ("": all opus)
     };
     explicit Workspaces(const Config &config, QObject *parent = nullptr);
 

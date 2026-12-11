@@ -51,7 +51,7 @@ ApplicationWindow {
         return item
     }
     readonly property bool overlayOpen: win.helpVisible || pendingPopup.opened || closeDialog.opened
-                                        || peekDrawer.opened || newAgentDialog.opened || phoneDialog.opened
+                                        || peekDrawer.opened || newAgentDialog.opened || freshDialog.opened || phoneDialog.opened
                                         || storiesDialog.opened || teamDialog.opened || techDialog.opened || scoutDialog.opened
                                         || decisionsDialog.opened || linksDialog.opened || usageDialog.opened
                                         || burgerMenu.opened || updatesDialog.opened
@@ -129,6 +129,10 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+B"; context: Qt.ApplicationShortcut; onActivated: sessionPanel.toggle() }
 
     // Asks before closing an agent's session (PROTOCOL.md 6.2).
+    function askFresh(agent, label) {
+        freshDialog.ask(agent, label)
+    }
+
     function askClose(agent, label, live) {
         closeDialog.agent = agent
         closeDialog.label = label
@@ -150,6 +154,7 @@ ApplicationWindow {
                 closeDialog.close()
                 peekDrawer.close()
                 newAgentDialog.close()
+                freshDialog.close()
                 phoneDialog.close()
                 storiesDialog.close()
                 teamDialog.close()
@@ -1059,6 +1064,7 @@ ApplicationWindow {
 
     PeekDrawer { id: peekDrawer }
     NewAgentDialog { id: newAgentDialog }
+    FreshSessionDialog { id: freshDialog }
     PhoneDialog { id: phoneDialog }
     UsageDialog { id: usageDialog }
     UpdatesDialog { id: updatesDialog }

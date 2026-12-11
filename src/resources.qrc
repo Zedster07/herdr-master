@@ -20,6 +20,8 @@
         <file alias="PeekDrawer.qml">PeekDrawer.qml</file>
         <file alias="AwayDigest.qml">AwayDigest.qml</file>
         <file alias="NewAgentDialog.qml">NewAgentDialog.qml</file>
+        <file alias="ModelPicker.qml">ModelPicker.qml</file>
+        <file alias="FreshSessionDialog.qml">FreshSessionDialog.qml</file>
         <file alias="PhoneDialog.qml">PhoneDialog.qml</file>
         <file alias="StoriesDialog.qml">StoriesDialog.qml</file>
         <file alias="TeamDialog.qml">TeamDialog.qml</file>

@@ -143,6 +143,15 @@ allowed them elsewhere:
 - closing or renaming agents, panes, workspaces or tabs;
 - changing the app's own settings or the phones paired with it.
 
+## Models and fresh sessions
+
+Every agent the app or master starts gets an explicit model: its role's, from your
+team file, else Opus. Risky work (payments, sign-in, security, data loss, production)
+gets Opus. Fable is used only when you pick it yourself in the New agent or New task
+window. **New task** on a card starts an agent again without its old conversation,
+after it has written down where it stands. An example team file with a model per
+role is in master's folder, `team-template/team.json`.
+
 One thing to know: `herdr agent start` runs without asking and passes its
 arguments on to Claude, so master could start an agent with flags you wouldn't
 pick yourself (such as one that skips that agent's permission prompts). If

@@ -1,4 +1,5 @@
 #include "sessions.h"
+#include "models.h"
 
 #include "background.h"
 #include "herdrrun.h"
@@ -322,6 +323,14 @@ void Sessions::finishClose(const QString &agent, const QString &workspace, const
 }
 
 bool Sessions::resume(const QString &sessionId, const QString &label) {
+    return open(sessionId, label, false);
+}
+
+bool Sessions::startFresh(const QString &sessionId, const QString &label) {
+    return open(sessionId, label, true);
+}
+
+bool Sessions::open(const QString &sessionId, const QString &label, bool fresh) {
     int index = -1;
     for (int i = 0; i < m_entries.size(); ++i)
         if (m_entries[i].sessionId == sessionId)
@@ -345,7 +354,7 @@ bool Sessions::resume(const QString &sessionId, const QString &label) {
         for (auto &e : m_entries)
             if (e.sessionId == sessionId)
                 e.error = message;
-        fail(s.agent, tr("Could not resume %1: %2").arg(s.agent, message));
+        fail(s.agent, (fresh ? tr("Could not start %1: %2") : tr("Could not resume %1: %2")).arg(s.agent, message));
     };
 
     run({"workspace", "create", "--cwd", s.cwd, "--label", s.label, "--no-focus"}, 15000,
@@ -358,8 +367,7 @@ bool Sessions::resume(const QString &sessionId, const QString &label) {
         const QString pane = result["root_pane"].toObject()["pane_id"].toString();
         const QString tab = result["tab"].toObject()["tab_id"].toString(workspace + ":t1");
         run({"tab", "rename", tab, s.label}, 15000, [=](bool, const QJsonObject &, const QString &) {
-            run({"agent", "start", s.agent, "--kind", s.kind, "--pane", pane, "--timeout", "120000", "--",
-                 "--resume", s.sessionId},
+            run(Models::startArgs(m_teamFile, s.agent, s.kind, pane, fresh ? QString() : s.sessionId),
                 130000, [=](bool ok, const QJsonObject &, const QString &error) {
                 if (!ok) {
                     // Don't leave a half-made workspace behind.
@@ -368,12 +376,15 @@ bool Sessions::resume(const QString &sessionId, const QString &label) {
                     return;
                 }
                 for (int i = m_entries.size() - 1; i >= 0; --i)
-                    if (m_entries[i].sessionId == sessionId)
+                    if (!fresh && m_entries[i].sessionId == sessionId)
                         m_entries.removeAt(i);
                 save();
                 m_busy.remove(s.agent);
                 emit changed();
-                emit resumed(s.agent);
+                if (fresh)
+                    emit startedFresh(s.agent);
+                else
+                    emit resumed(s.agent);
             });
         });
     });

@@ -21,6 +21,8 @@ Popup {
     }
     Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
     onOpened: job.forceActiveFocus()
+    // A model picked and then cancelled isn't carried to the next agent.
+    onClosed: picker.reset()
 
     readonly property string folderText: folder.text.trim()
     readonly property bool folderOk: folderText === "" || backend.folderExists(folderText)
@@ -29,9 +31,10 @@ Popup {
     function send() {
         if (!ready)
             return
-        if (backend.requestNewAgent(job.text, folder.text)) {
+        if (backend.requestNewAgent(job.text, folder.text, picker.model_)) {
             job.text = ""
             folder.text = ""
+            picker.reset()
             close()
         }
     }
@@ -66,6 +69,10 @@ Popup {
             color: theme.red
             font.pixelSize: 12
             wrapMode: Text.Wrap
+        }
+        ModelPicker {
+            id: picker
+            Layout.fillWidth: true
         }
         Text {
             Layout.fillWidth: true

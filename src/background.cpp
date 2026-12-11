@@ -110,10 +110,12 @@ QHash<QString, int> BackgroundWatch::counts() const {
 void BackgroundWatch::scanNow() {
     const int generation = ++m_generation;
     auto found = std::make_shared<QHash<QString, QStringList>>();
+    auto known = std::make_shared<QSet<QString>>();
     auto left = std::make_shared<int>(m_panes.size());
-    auto finish = [this, generation, found] {
+    auto finish = [this, generation, found, known] {
         if (generation != m_generation)
             return;
+        m_known = *known;
         const bool differs = *found != m_shells;
         m_shells = *found;
         if (counts().isEmpty())
@@ -129,7 +131,9 @@ void BackgroundWatch::scanNow() {
     }
     for (auto it = m_panes.begin(); it != m_panes.end(); ++it) {
         const QString agent = it.key(), pane = it.value();
-        auto done = [found, left, finish, agent](const QStringList &shells) {
+        auto done = [found, known, left, finish, agent](const QStringList &shells, bool answered) {
+            if (answered)
+                known->insert(agent);
             if (!shells.isEmpty())
                 found->insert(agent, shells);
             if (--*left == 0)
@@ -139,11 +143,11 @@ void BackgroundWatch::scanNow() {
             [this, pane, done](bool ok, const QJsonObject &result, const QString &, const QByteArray &) {
                 const qint64 pid = ok ? Sessions::claudePid(result) : 0;
                 if (pid > 0 && QFileInfo::exists(QString("%1/%2/task").arg(m_procRoot).arg(pid))) {
-                    done(Background::shells(pid, m_procRoot));
+                    done(Background::shells(pid, m_procRoot), true);
                     return;
                 }
                 if (!ok) {
-                    done({});
+                    done({}, false);
                     return;
                 }
                 // No process tree to read: count from Claude's footer.
@@ -153,7 +157,7 @@ void BackgroundWatch::scanNow() {
                         QStringList shells;
                         for (int i = 0; i < n; ++i)
                             shells << QObject::tr("background shell %1").arg(i + 1);
-                        done(shells);
+                        done(shells, ok);
                     });
             });
     }

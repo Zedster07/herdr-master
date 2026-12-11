@@ -84,7 +84,7 @@ Pick by the job's domain. Avoid every emoji on a live workspace; reusing a close
 - [ ] Label is exactly `<emoji> <name>`.
 - [ ] Same NAME in both commands:
       `herdr workspace create --cwd <dir> --label "<emoji> <name>"` then
-      `herdr agent start <name> --kind claude --pane <pane-id>`.
+      `herdr agent start <name> --kind claude --pane <pane-id> -- --model <model>`.
 - [ ] Read aloud: `herdr agent prompt <name> "..."` sounds right.
 - [ ] Told the user the pick and the one-line reason.
 - [ ] Renaming? Change the label only; never the live agent's NAME.

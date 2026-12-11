@@ -162,7 +162,12 @@ Rectangle {
                         HoverHandler { id: hover; cursorShape: entry.busy ? Qt.BusyCursor : Qt.PointingHandCursor }
                         TapHandler {
                             enabled: !entry.busy
-                            onTapped: backend.resumeSession(entry.modelData.sessionId)
+                            // Not on the bottom row: "Start fresh" is there,
+                            // and one tap must not also resume.
+                            onTapped: point => {
+                                if (point.position.y < entryColumn.y + freshRow.y)
+                                    backend.resumeSession(entry.modelData.sessionId)
+                            }
                         }
                         ToolTip.visible: hover.hovered && !busy
                         ToolTip.delay: 600
@@ -185,7 +190,7 @@ Rectangle {
                                     elide: Text.ElideRight
                                 }
                                 Text {
-                                    text: entry.busy ? qsTr("Resuming…") : panel.when(entry.modelData.closedAt)
+                                    text: entry.busy ? qsTr("Starting…") : panel.when(entry.modelData.closedAt)
                                     color: entry.busy ? theme.accent : theme.muted
                                     font.pixelSize: 11
                                 }
@@ -215,6 +220,26 @@ Rectangle {
                                 color: theme.red
                                 font.pixelSize: 11
                                 wrapMode: Text.Wrap
+                            }
+                            RowLayout {
+                                id: freshRow
+                                Layout.fillWidth: true
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: entry.modelData.done ? qsTr("Its task is done.") : ""
+                                    color: theme.green
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
+                                }
+                                ChoiceButton {
+                                    id: freshButton
+                                    text: qsTr("Start fresh")
+                                    implicitHeight: 24
+                                    enabled: !entry.busy
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Start %1 with a new conversation (the old one is kept)").arg(entry.modelData.agent)
+                                    onClicked: backend.startFreshSession(entry.modelData.sessionId)
+                                }
                             }
                         }
                     }
