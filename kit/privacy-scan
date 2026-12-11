@@ -1,0 +1,85 @@
+#!/bin/bash
+# The privacy check of the shareable package (kit/build-dist), on its own so
+# it can be tested without building one:
+#   kit/privacy-scan <private.json> <extracted package> <source folder>
+# Exit 0: nothing personal found. 1: found (listed on stderr). 2: the check
+# couldn't run, which must stop a build as surely as a find.
+#
+# What is refused: the words in private.json (not committed), home paths
+# (/home/<name>; /home/you is the docs' example) and email addresses.
+# - Text files in the package and every source file (the QML, JS and pages
+#   compiled into the binary as resources, and the C++ itself): all three,
+#   ignoring case.
+# - Compiled programs (ELF): the words and home paths in their raw bytes,
+#   ignoring case. Email addresses in their printable strings, ignoring case,
+#   except where the part before the @ is a single character: machine code
+#   is full of byte runs like "Q", "@", "c6.EOO" in one string, which look
+#   like an address. Every
+#   address the program's own code carries is also in a source file above,
+#   where the full check applies.
+# - Any other file with binary bytes (a NUL): the full check on its raw
+#   bytes and on its printable strings, with no exception.
+set -uo pipefail
+
+[ $# -eq 3 ] || { echo "usage: kit/privacy-scan <private.json> <extracted package> <source folder>" >&2; exit 2; }
+private=$1 pkgdir=$2 srcdir=$3
+[ -d "$pkgdir" ] && [ -d "$srcdir" ] || { echo "privacy-scan: $pkgdir or $srcdir isn't a folder" >&2; exit 2; }
+command -v strings >/dev/null || { echo "privacy-scan: strings (binutils) is missing, so the binary can't be checked" >&2; exit 2; }
+
+# A broken or empty list must stop the build, not shrink the check to nothing.
+words="$(python3 -c '
+import json, sys
+w = json.load(open(sys.argv[1])).get("words")
+if not isinstance(w, list) or not w or not all(isinstance(x, str) and x for x in w):
+    sys.exit("privacy-scan: " + sys.argv[1] + ": \"words\" must be a non-empty list of strings")
+print("|".join(x.replace("\\b", "") for x in w))' "$private")" \
+  || { echo "privacy-scan: can't read the personal words, so the check can't run" >&2; exit 2; }
+home='/home/[A-Za-z0-9_-]+'
+email='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}'
+full="$words|$home|$email"
+# In an ELF's strings: an address with at least two characters before the @.
+email_elf='[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9-]+\.[A-Za-z]{2,}'
+
+mapfile -t sources < <(find "$srcdir" -type f \( -name '*.qml' -o -name '*.js' -o -name '*.json' \
+                              -o -name '*.html' -o -name '*.css' -o -name '*.svg' -o -name '*.qrc' \
+                              -o -name '*.ts' -o -name '*.py' -o -name '*.sh' \
+                              -o -name '*.cpp' -o -name '*.h' \))
+[ "${#sources[@]}" -gt 10 ] || { echo "privacy-scan: found only ${#sources[@]} source files to check" >&2; exit 2; }
+mapfile -t files < <(find "$pkgdir" -type f)
+[ "${#files[@]}" -gt 0 ] || { echo "privacy-scan: the package folder is empty" >&2; exit 2; }
+
+# grep exits 1 for "no match" and 2 for an error: an error is a check that
+# didn't run, never a pass. (Marked in a file: the scan runs in a subshell.)
+marker="$(mktemp -t privacy-scan.XXXXXX)" || { echo "privacy-scan: mktemp failed" >&2; exit 2; }
+trap 'rm -f "$marker"' EXIT
+scan() { grep "$@"; [ $? -le 1 ] || { echo "privacy-scan: grep $* failed" >&2; echo failed >"$marker"; }; }
+
+found="$(
+  for f in "${files[@]}"; do
+    rel="${f#"$pkgdir"/}"
+    # The author's name, on purpose.
+    [ "$rel" = usr/share/licenses/herdr-master/LICENSE ] && continue
+    if [ ! -s "$f" ] || grep -qI '' "$f"; then
+      scan -oiHE "$full" "$f"
+    else
+      out="$(strings -a -n 6 "$f")" || { echo "privacy-scan: strings failed on $rel" >&2; echo failed >"$marker"; continue; }
+      if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ]; then
+        scan -aoiHE "$words|$home" "$f"
+        hits="$(scan -oiE "$email_elf" <<<"$out")"
+      else
+        scan -aoiHE "$full" "$f"
+        hits="$(scan -oiE "$full" <<<"$out")"
+      fi
+      [ -z "$hits" ] || sed "s#^#$f:#" <<<"$hits"
+    fi
+  done
+  scan -oiHE "$full" "${sources[@]}"
+)"
+[ ! -s "$marker" ] || { echo "privacy-scan: the check failed to run" >&2; exit 2; }
+found="$(sed -e "s#^$pkgdir/#package: #" -e "s#^$srcdir/#source: #" <<<"$found" | grep -v ':/home/you$' | grep -v '^$' || true)"
+if [ -n "$found" ]; then
+  echo "privacy-scan: personal details:" >&2
+  sort <<<"$found" | uniq -c >&2
+  exit 1
+fi
+exit 0

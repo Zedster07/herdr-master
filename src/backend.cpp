@@ -259,6 +259,11 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
     if (QCoreApplication::instance())
         QCoreApplication::instance()->installEventFilter(this);
     connect(&m_updater, &Updater::notice, this, &Backend::notice);
+    connect(&m_releases, &Releases::notice, this, &Backend::notice);
+    connect(&m_releases, &Releases::quitRequested, this, [this] {
+        saveDrafts();
+        QCoreApplication::quit();
+    });
     connect(&m_updater, &Updater::quitRequested, this, [this] {
         saveDrafts();
         QCoreApplication::quit();

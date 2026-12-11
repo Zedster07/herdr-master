@@ -24,6 +24,10 @@
 #include "updater.h"
 #include "agentscreens.h"
 #include "costs.h"
+#include "weekly.h"
+#include <QCoreApplication>
+#include <QStandardPaths>
+#include "releases.h"
 #include "away.h"
 #include "phone.h"
 #include "stories.h"
@@ -43,6 +47,14 @@ struct BackendConfig {
     QString wlPaste = "wl-paste";  // clipboard fallback on Wayland
     QString claudeSessions;        // ~/.claude/sessions
     QString claudeProjects;        // ~/.claude/projects
+    QString claudeSettings;        // ~/.claude/settings.json ("": the weekly switch is off for good)
+    // Published releases (v0.21): GitHub's latest-release API ("": no
+    // checks, as in tests), where assets must come from, and the terminal
+    // the installer runs in.
+    QString releasesApi;
+    QString releasesDownloads;
+    QString terminal = "xdg-terminal-exec";
+    QString version;               // this build's version ("": the app's)
     QString herdrSession;          // ~/.config/herdr/session.json
     QString opener = "xdg-open";   // opens links on cards (only on a click)
     QString openers;               // ~/.config/herdr-master/openers.json ("": none)
@@ -129,6 +141,8 @@ class Backend : public QObject {
     Q_PROPERTY(Locks *locks READ locks CONSTANT)
     Q_PROPERTY(AgentScreens *screens READ screens CONSTANT)
     Q_PROPERTY(Costs *costs READ costs CONSTANT)
+    Q_PROPERTY(Weekly *weekly READ weekly CONSTANT)
+    Q_PROPERTY(Releases *releases READ releases CONSTANT)
     Q_PROPERTY(Away *away READ away CONSTANT)
     Q_PROPERTY(Phone *phone READ phone CONSTANT)
     Q_PROPERTY(Stories *stories READ stories CONSTANT)
@@ -282,6 +296,8 @@ public:
     Locks *locks() { return &m_locks; }
     AgentScreens *screens() { return &m_screens; }
     Costs *costs() { return &m_costs; }
+    Weekly *weekly() { return &m_weekly; }
+    Releases *releases() { return &m_releases; }
     Away *away() { return &m_away; }
     Phone *phone() { return &m_phone; }
     Stories *stories() { return &m_stories; }
@@ -431,6 +447,10 @@ private:
     MasterReply m_reply{m_config.program,
                         m_config.claudeSessions.isEmpty() ? QDir::homePath() + "/.claude/sessions" : m_config.claudeSessions,
                         m_config.claudeProjects.isEmpty() ? QDir::homePath() + "/.claude/projects" : m_config.claudeProjects};
+    // This PC's share of the weekly limit (v0.20).
+    Weekly m_weekly{Weekly::Config{m_config.stateDir, m_config.claudeSettings,
+                                   m_config.claudeProjects.isEmpty() ? QDir::homePath() + "/.claude/projects" : m_config.claudeProjects,
+                                   m_config.userBinary}};
     bool applyTitle(const QString &agent, const QString &label);
     // One `herdr workspace rename` at a time per workspace; a title saved
     // meanwhile waits, so the last one typed is the one herdr ends with.
@@ -441,6 +461,11 @@ private:
     QSet<QString> m_unnamed;  // card files herdr has no live agent for
     void checkUnnamed();
     Updater m_updater{m_config.userBinary, m_config.buildInfo, m_config.running};
+    Releases m_releases{Releases::Config{
+        m_config.version.isEmpty() ? QCoreApplication::applicationVersion() : m_config.version, m_config.releasesApi,
+        m_config.releasesDownloads, m_config.stateDir,
+        QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/herdr-master", m_config.terminal,
+        m_config.running}};
     Locks m_locks{m_config.stateDir + "/locks.json"};
     Notifier m_notifier{m_config.notifySink, m_config.stateDir + "/notified.json"};
     AgentScreens m_screens{m_config.program};

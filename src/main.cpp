@@ -32,9 +32,22 @@ static QString setting(const QCommandLineParser &parser, const QString &option, 
 }
 
 int main(int argc, char *argv[]) {
+    // Claude Code's status line (v0.20): `herdr-master --statusline <state
+    // dir>` gets the session's JSON on stdin, records the weekly figure and
+    // prints the user's own status line. No window, no display: it runs on
+    // every redraw of every session, so it starts nothing else.
+    if (argc == 3 && qstrcmp(argv[1], "--statusline") == 0) {
+        QCoreApplication core(argc, argv);
+        QFile in;
+        if (!in.open(stdin, QIODevice::ReadOnly))
+            return 1;
+        const QByteArray out = Weekly::record(in.readAll(), QString::fromLocal8Bit(argv[2]), QDateTime::currentSecsSinceEpoch());
+        fwrite(out.constData(), 1, out.size(), stdout);
+        return 0;
+    }
     QGuiApplication app(argc, argv);
     app.setApplicationName("herdr-master");
-    app.setApplicationVersion("0.19.0");
+    app.setApplicationVersion("0.21.0");
 
     // Matches the window to herdr-master.desktop, so the compositor (Wayland
     // app_id) and the launcher pick up the installed icon.
@@ -70,6 +83,15 @@ int main(int argc, char *argv[]) {
     config.resumeMaster = qEnvironmentVariable("HERDR_MASTER_RESUME_MASTER", "1") != "0";
     config.claudeSessions = setting(parser, {}, "HERDR_MASTER_CLAUDE_SESSIONS", QDir::homePath() + "/.claude/sessions");
     config.claudeProjects = setting(parser, {}, "HERDR_MASTER_CLAUDE_PROJECTS", QDir::homePath() + "/.claude/projects");
+    // Updates (v0.21): the public repo's latest release, asked without an
+    // account. HERDR_MASTER_RELEASES_API="" turns the checks off.
+    config.releasesApi = qEnvironmentVariableIsSet("HERDR_MASTER_RELEASES_API")
+                             ? qEnvironmentVariable("HERDR_MASTER_RELEASES_API")
+                             : QString("https://api.github.com/repos/Zedster07/herdr-master/releases/latest");
+    config.releasesDownloads = setting(parser, {}, "HERDR_MASTER_RELEASES_DOWNLOADS",
+                                       "https://github.com/Zedster07/herdr-master/releases/download/");
+    config.terminal = setting(parser, {}, "HERDR_MASTER_TERMINAL", "xdg-terminal-exec");
+    config.claudeSettings = setting(parser, {}, "HERDR_MASTER_CLAUDE_SETTINGS", QDir::homePath() + "/.claude/settings.json");
     config.herdrSession = setting(parser, {}, "HERDR_MASTER_HERDR_SESSION", QDir::homePath() + "/.config/herdr/session.json");
     config.opener = setting(parser, {}, "HERDR_MASTER_OPENER", "xdg-open");
     config.openers = setting(parser, {}, "HERDR_MASTER_OPENERS", QDir::homePath() + "/.config/herdr-master/openers.json");
@@ -175,6 +197,8 @@ int main(int argc, char *argv[]) {
         config.claudeSessions = config.claudeProjects = scratch.path();
         config.herdrSession = scratch.path() + "/none.json";
         config.openers.clear();  // never writes the user's openers.json
+        config.releasesApi.clear();  // no update check
+        config.claudeSettings.clear();
         config.tailscale = "/bin/false";
         config.storiesDir = scratch.path() + "/stories";  // never the real folder
         config.storiesSettings.clear();

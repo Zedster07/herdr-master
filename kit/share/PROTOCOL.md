@@ -443,3 +443,81 @@ The user wants a few important decisions, not a long list.
 - **Route:** `POST /api/decide` `{kind: "tech"|"scout", id, decision, note, version, requestId}`, with the same locks as every phone POST (allowed Tailscale login, paired device, Origin, `X-Herdr-Master`, CSRF token, request id, 10 changes a minute). `version` is required: a request changed since the phone showed it is refused (409). 202 means the desktop started recording it. `/api/state` adds `version` to each Tech and Scout item, `techCantDecide` / `scoutCantDecide` (why not, when the script is missing) and `scope.decide`.
 - **Same path, same messages for master:** the desktop's `techwatch.py decide` / `scout.py decide`, then the same `[dashboard] tech=<id> agent=<agent> decision=<approve|decline> note="…"` and `[dashboard] scout=<id> decision=<interested|applied|dismiss> note="…"` lines as a click at the desk (sections 20 and 21). Master can't tell where it came from, and needn't. `$S/phone.log` records the device, the item and the decision, not the note.
 
+
+## 26. v0.20.0: this PC's share of the weekly limit (2026-12-10, requested by the user)
+
+The header no longer shows "≈ $X today" (API list prices mean nothing on a subscription). In its place: **this PC's Claude use today as a share of the subscription's weekly limit**, not the account's (the account is used from several laptops). Cards keep their per-agent token and cost chips (§14).
+
+**Where the weekly figure comes from.** Claude Code passes a status-line command `rate_limits.seven_day.used_percentage` (0–100, may be fractional) and `resets_at` (epoch seconds). It does this for Pro, Max and Ultra subscribers, after a session's first reply. Claude Code keeps no other local copy of the figure. The app never asks Anthropic's servers for it.
+
+**The switch** (click the header figure or press Ctrl+U; **off by default**):
+- On: the app backs up `~/.claude/settings.json` to `$S/weekly/claude-settings.<time>.json`. Backups are mode 600, the last five are kept, and none is made when nothing changed. It then sets the top-level `statusLine` to `{"type":"command","command":"'<~/.local/bin/herdr-master>' --statusline '<$S>'"}`.
+  - The edit is textual: nothing else in the file changes.
+  - The file is re-read just before writing; if it changed meanwhile (Claude Code saved it), nothing is written.
+  - A link is written through to its target.
+  - It refuses when the file isn't a JSON object, has `statusLine` twice, or the installed app isn't there.
+- A status line the user already had is kept. Its value goes to `$S/weekly/statusline.json` (`{installed, previous, settings, created, at}`), its other fields (padding, refreshInterval) stay, and the recorder runs it with the same input and prints its output.
+  - A `previous` that is itself this app's recorder (left over from a reset state folder) is replaced, not chained.
+  - The chained command runs with `HERDR_MASTER_IN_STATUSLINE=1`. A recorder started with that set does nothing, so it can never start itself.
+- Off: when `statusLine` still has the content that was put in (compared as JSON, since Claude Code rewrites the file in its own layout), it puts the previous value back or removes the member. A file the app created is removed again.
+  - Otherwise (someone else's status line now, no status line, no settings file, no record of what was put in) it turns off and leaves the file as it is, saying why.
+- The app warns when the settings no longer run the recorder, when the installed binary is gone, when the switch is off but the settings still run the recorder, and when no reading came in 30 minutes after turning it on although Claude was used.
+
+**The recorder**, `herdr-master --statusline <state dir>`:
+- No window, about 60 ms. It reads the JSON on stdin.
+- It appends `{"t","pct","reset"}` to `$S/weekly/readings.jsonl` in one append-mode write.
+- **Stale figures.** Every session redraws with the figure of its own last reply, so idle sessions repeat older, lower figures. Seen live: 49, 58, 67 and 68 within one second. Within a window the figure only goes up. So a reading is kept only when it is the highest of its window so far, in a newer window, or the same top figure 10 minutes after the last kept line. The calibration applies the same rule to what is in the file. The figure arrives as a whole number, which is why a pair needs a 2-point rise. A `used_percentage` outside 0–100 isn't recorded and is reported.
+- It then runs the chained status line through `/bin/sh -c`, with stderr discarded, stopping it after 10 s. A failure or non-zero exit is reported.
+- Errors go to `$S/weekly/recorder-error.txt`, which the app shows. A good run removes the file. That includes running while `statusline.json` is missing, which means the switch is off but the settings still run the recorder.
+- When `readings.jsonl` passes 2 MB, the app renames it over `readings.old.jsonl` and reads both.
+
+**This PC's use:**
+- What counts: every `*.jsonl` under `~/.claude/projects` (subagents included) modified in the last 29 days.
+- What is read: only `"type":"assistant"` lines with `usage`, from each file's last offset, off the UI thread. The first read takes 7 s warm on 2 GB (42 s from a cold disk). The UI uses a copy made after each read.
+- What is reported: unreadable files (counted, the first named), unreadable lines, a missing projects folder, and files read with no calls found (a format change).
+- Each API call counts once across files, by `message.id/requestId`.
+- Weighting: per model at API list prices, the same table as §14. Unknown models count zero and are named. `<synthetic>` is skipped.
+
+**Calibration** (`Weekly::calibrate`):
+- Readings from the last 28 days are sorted by time. An anchor reading slides forward while the figure stands still.
+- A new weekly window (`resets_at` moved by more than 1 h), a drop, or a gap over 12 h restarts from the current reading.
+- A pair is made when the figure rose by at least 2 points. Its ratio is this PC's use in (anchor, reading] ÷ rise.
+- Other laptops only add to a rise, so every ratio is a lower bound. The estimate is the 80th percentile of the ratios, once there are at least 5 pairs.
+- **Burst (v0.20.1):** readings within 60 s of each other count as one, at their highest. When the status line comes on, every session reports at once, old figures and new. Each reading also records the reporting `session` (its `session_id`).
+- **Provisional (v0.20.1):** with 1-4 pairs, the header shows "≈ N% of weekly (provisional)", using the highest ratio so far. With no 2-point pair yet, pairs from 1-point rises are used, and the tooltip says this can be off by half or double. A provisional figure over 100% isn't shown; it stays "calibrating…". With no pair at all it says "calibrating…", never a number.
+- **The account's figure** comes first in the tooltip from the first reading: the latest window's highest figure.
+- Today's share: use since local midnight ÷ the estimate, shown as "this PC today: ≈ N% of weekly" (one decimal under 10). If anything it leans high.
+- The tooltip and the dialog give the number of windows, how many fall within 25% of the estimate, and the account's latest figure with its reset time.
+
+**Nothing leaves the PC.** The app makes no network calls for this. It changes Claude Code's settings only when the user flips the switch.
+
+## 27. v0.21.0: one menu, and updates from GitHub (2026-12-11, requested by the user)
+
+**The header** keeps the status text: "N need you", "N open questions", this PC's weekly share, and the delivery state. Every view and action moved into one menu (☰ at the right, F10 or the Menu key): Decisions, Stories, Team, Tech, Scout, Links, New agent, Phone access, notifications, the weekly switch, Look for updates, Update, and the keyboard shortcuts.
+- Rows keep their badges. Rows for views a user doesn't have (no team.json, no Tech or Scout) are hidden.
+- ☰ shows the Decisions count, red when one is a blocker. It also shows a dot for an update, Scout alerts, unreadable request files, or the phone switched on but unreachable.
+- All shortcuts still work. Nothing about cards, the outbox or messages to master changed.
+
+**Look for updates** (`Releases`, src/releases.cpp):
+- It runs `GET https://api.github.com/repos/Zedster07/herdr-master/releases/latest`, unauthenticated, sending only `User-Agent: herdr-master/<version>`.
+- It compares X.Y.Z numerically. A build newer than the release reads "Up to date (this build, A, is newer than the release, B)" and is never offered the release.
+- Errors are said plainly: offline, rate-limited (with the reset time), no release, or a tag it can't read.
+- The result is kept in `$S/update-check.json`.
+- The quiet check runs once a day; the first look is 30 s after start, then hourly until a day has passed. It never pops anything up: a dot on ☰ and on the row. If the quiet check fails, the last good result stays, with a note.
+
+**Update:**
+- Only when an update is available.
+- It downloads `install.sh`, `herdr-master-*.pkg.tar.zst` and its `.sha256` from the release. The URLs must start with `https://github.com/Zedster07/herdr-master/releases/download/`, with plain file names and at most 300 MB each.
+- Files go into `~/.cache/herdr-master/update-<ver>-<time>/` (0700).
+- The app checks the sha256 itself, so a damaged package never reaches the terminal.
+- It writes `run-update.sh` and opens it with `xdg-terminal-exec bash run-update.sh`. The script runs `bash ./install.sh`, which verifies the checksum again and calls sudo itself for pacman. **The app never runs sudo.**
+- Redirects are checked: API redirects stay on the API's host, and downloads go only to github.com or *.githubusercontent.com. Each file must have the size GitHub gave for it.
+- The script writes `started`, then `exit-code` (written whole, by rename). It writes 130 when its window is closed or Ctrl+C is pressed. The app watches every 2 s.
+- With no `started` after 1 min, it says no terminal ran the installer and gives the command to run. **Stop waiting** in the dialog gives Update back. After 2 h it gives up.
+- Exit 0: it runs `/usr/bin/herdr-master --version`, which must be the release's version. Only then does it offer **Restart now**: that binary's `--self-test`, then `--relaunched`, then this window quits, keeping drafts.
+- A copy running from elsewhere, such as a user build in `~/.local/bin`, is named in the dialog: the package doesn't replace it.
+- Anything else says what happened. Nothing is restarted.
+- Trust: the download comes over HTTPS from GitHub. The checksum travels with the package, so it only catches damage.
+- Overrides: `HERDR_MASTER_RELEASES_API` ("" turns it off; the self-test turns it off), `HERDR_MASTER_RELEASES_DOWNLOADS`, `HERDR_MASTER_TERMINAL`.
+
+**Tested** against a fake release feed (a local HTTP server): available with notes, up to date, local build newer, rate-limited, no release, unreadable tag, offline, and a failed quiet check keeping the last result. The Update tests cover a fake terminal running a fake installer (installed), an installer failing (exit 3), a damaged package, a missing checksum, and files outside the project's releases.

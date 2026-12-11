@@ -53,7 +53,8 @@ ApplicationWindow {
     readonly property bool overlayOpen: win.helpVisible || pendingPopup.opened || closeDialog.opened
                                         || peekDrawer.opened || newAgentDialog.opened || phoneDialog.opened
                                         || storiesDialog.opened || teamDialog.opened || techDialog.opened || scoutDialog.opened
-                                        || decisionsDialog.opened || linksDialog.opened
+                                        || decisionsDialog.opened || linksDialog.opened || usageDialog.opened
+                                        || burgerMenu.opened || updatesDialog.opened
     function openPeek(agent, label) { peekDrawer.show(agent, label) }
     // Shows an agent's card on the board (Team view): opens its row, scrolls
     // to it and rings it. False when the board has no card for the agent.
@@ -103,6 +104,9 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+O"; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen && backend.scout.available; onActivated: scoutDialog.open() }
     Shortcut { sequence: "Ctrl+D"; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen; onActivated: decisionsDialog.open() }
     Shortcut { sequence: "Ctrl+I"; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen; onActivated: linksDialog.open() }
+    Shortcut { sequence: "Ctrl+U"; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen; onActivated: usageDialog.open() }
+    // The header's menu (v0.21).
+    Shortcut { sequences: ["F10", "Menu"]; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen; onActivated: burgerMenu.open() }
     Shortcut { sequence: "J"; context: Qt.ApplicationShortcut; enabled: !win.typing() && !win.overlayOpen; onActivated: focusOrder.moveOpen(win.currentBlock(), 1) }
     Shortcut { sequence: "K"; context: Qt.ApplicationShortcut; enabled: !win.typing() && !win.overlayOpen; onActivated: focusOrder.moveOpen(win.currentBlock(), -1) }
     // From nowhere in particular (the grid), ↓/↑ start the walk too.
@@ -153,6 +157,9 @@ ApplicationWindow {
                 scoutDialog.close()
                 decisionsDialog.close()
                 linksDialog.close()
+                usageDialog.close()
+                burgerMenu.close()
+                updatesDialog.close()
                 return
             }
             let item = win.activeFocusItem ? win.activeFocusItem.parent : null
@@ -291,204 +298,23 @@ ApplicationWindow {
                         color: theme.foreground
                         font.pixelSize: 13
                     }
-                    // Today's estimated cost of every agent (v0.9).
+                    // This PC's share of the weekly limit today (v0.20); it
+                    // replaced the API-price estimate, which means nothing on
+                    // a subscription. A click opens the switch and the method.
                     Text {
-                        visible: backend.costs.todayTokens > 0
-                        text: qsTr("≈ $%1 today").arg(backend.costs.todayTotal.toFixed(2)) + (backend.costs.todayUnpriced > 0 ? " +?" : "")
-                        color: theme.muted
+                        id: weeklyLabel
+                        text: backend.weekly.label
+                        color: backend.weekly.problem !== "" ? theme.yellow
+                               : (backend.weekly.state === "ready" || backend.weekly.state === "provisional") ? theme.foreground : theme.muted
                         font.pixelSize: 13
-                        HoverHandler { id: totalHover }
-                        ToolTip.visible: totalHover.hovered
-                        ToolTip.text: qsTr("Every agent's tokens today, at Anthropic's API list prices. An estimate: a subscription bills differently.")
-                                      + (backend.costs.todayUnpriced > 0 ? "\n" + qsTr("+? %1 tokens of models without a known price are left out; the cards name them.").arg(backend.costs.todayUnpriced) : "")
-                    }
-                    // Decisions (v0.18): what waits on the user, with how many.
-                    Button {
-                        id: decisionsButton
-                        text: qsTr("Decisions")
-                        flat: true
-                        font.pixelSize: 13
-                        font.capitalization: Font.MixedCase
-                        implicitHeight: 36
-                        rightPadding: decisionsBadge.visible ? decisionsBadge.width + 14 : leftPadding
-                        focusPolicy: Qt.NoFocus
-                        Accessible.name: qsTr("Top decisions, %1 waiting").arg(backend.decisions.count)
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Everything waiting on you, most pressing first: card questions, Tech requests, Scout deadlines (Ctrl+D)")
-                        onClicked: decisionsDialog.open()
-                        Rectangle {
-                            id: decisionsBadge
-                            visible: backend.decisions.count > 0
-                            anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                            width: Math.max(18, decisionsBadgeText.implicitWidth + 10)
-                            height: 18
-                            radius: 9
-                            color: backend.decisions.blockerCount > 0 ? theme.red : theme.accent
-                            Text {
-                                id: decisionsBadgeText
-                                anchors.centerIn: parent
-                                text: backend.decisions.count
-                                color: backend.decisions.blockerCount > 0 ? theme.brightForeground : theme.accentForeground
-                                font.pixelSize: 11
-                                font.weight: Font.Bold
-                            }
-                        }
-                    }
-                    Button {
-                        text: qsTr("Stories")
-                        flat: true
-                        font.pixelSize: 13
-                        font.capitalization: Font.MixedCase
-                        implicitHeight: 36
-                        focusPolicy: Qt.NoFocus
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("The workspace's stories: filter, read, change a status, start an agent (Ctrl+S)")
-                        onClicked: storiesDialog.open()
-                    }
-                    // The team (v0.13): only with a team.json.
-                    Button {
-                        visible: backend.team.available
-                        text: qsTr("Team")
-                        flat: true
-                        font.pixelSize: 13
-                        font.capitalization: Font.MixedCase
-                        implicitHeight: 36
-                        focusPolicy: Qt.NoFocus
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Who does what: the roles by department, and who holds them (Ctrl+T)")
-                        onClicked: teamDialog.open()
-                    }
-                    // Tech watch (v0.14): the agents' technology requests,
-                    // with how many wait for a decision.
-                    Button {
-                        id: techButton
-                        visible: backend.tech.available
-                        text: qsTr("Tech")
-                        flat: true
-                        font.pixelSize: 13
-                        font.capitalization: Font.MixedCase
-                        implicitHeight: 36
-                        rightPadding: techBadge.visible ? techBadge.width + 14 : leftPadding
-                        focusPolicy: Qt.NoFocus
-                        Accessible.name: qsTr("Tech, %n waiting for a decision", "", backend.tech.proposedCount)
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Technology the agents propose, and why: approve, decline or ask more (Ctrl+E)")
-                                      + (backend.tech.problems.length > 0 ? "\n" + qsTr("%n request files couldn't be read: see the Tech view.", "", backend.tech.problems.length) : "")
-                        onClicked: techDialog.open()
-                        Rectangle {
-                            id: techBadge
-                            // A count, or "!" when request files couldn't be read.
-                            readonly property bool trouble: backend.tech.problems.length > 0
-                            visible: backend.tech.proposedCount > 0 || trouble
-                            anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                            width: Math.max(18, badgeText.implicitWidth + 10)
-                            height: 18
-                            radius: 9
-                            color: trouble && backend.tech.proposedCount === 0 ? theme.red : theme.accent
-                            Text {
-                                id: badgeText
-                                anchors.centerIn: parent
-                                text: backend.tech.proposedCount > 0 ? backend.tech.proposedCount : "!"
-                                color: theme.accentForeground
-                                font.pixelSize: 11
-                                font.weight: Font.Bold
-                            }
-                        }
-                    }
-                    // Scout (v0.15): opportunities to triage; the badge counts
-                    // alerts since the tab was last opened.
-                    Button {
-                        id: scoutButton
-                        visible: backend.scout.available
-                        text: qsTr("Scout")
-                        flat: true
-                        font.pixelSize: 13
-                        font.capitalization: Font.MixedCase
-                        implicitHeight: 36
-                        rightPadding: scoutBadge.visible ? scoutBadge.width + 14 : leftPadding
-                        focusPolicy: Qt.NoFocus
-                        Accessible.name: qsTr("Scout, %n new alerts", "", backend.scout.unreadCount)
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Opportunities the scout agent found: events, grants, programs and more (Ctrl+O)")
-                                      + (backend.scout.unreadCount > 0 ? "\n" + qsTr("%n new alerts", "", backend.scout.unreadCount) : "")
-                                      + (backend.scout.problems.length > 0 ? "\n" + qsTr("%n opportunity files couldn't be read: see the Scout view.", "", backend.scout.problems.length) : "")
-                        onClicked: scoutDialog.open()
-                        Rectangle {
-                            id: scoutBadge
-                            readonly property bool trouble: backend.scout.problems.length > 0
-                            visible: backend.scout.unreadCount > 0 || trouble
-                            anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                            width: Math.max(18, scoutBadgeText.implicitWidth + 10)
-                            height: 18
-                            radius: 9
-                            color: trouble && backend.scout.unreadCount === 0 ? theme.red : theme.accent
-                            Text {
-                                id: scoutBadgeText
-                                anchors.centerIn: parent
-                                text: backend.scout.unreadCount > 0 ? backend.scout.unreadCount : "!"
-                                color: theme.accentForeground
-                                font.pixelSize: 11
-                                font.weight: Font.Bold
-                            }
-                        }
-                    }
-                    // Links (v0.18): running services, the tailnet, saved links.
-                    Button {
-                        text: qsTr("Links")
-                        flat: true
-                        font.pixelSize: 13
-                        font.capitalization: Font.MixedCase
-                        implicitHeight: 36
-                        focusPolicy: Qt.NoFocus
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Services running here, what the phone can reach over Tailscale, and saved links, each with a live dot (Ctrl+I)")
-                        onClicked: linksDialog.open()
-                    }
-                    Button {
-                        text: qsTr("+ New agent")
-                        flat: true
-                        font.pixelSize: 13
-                        font.capitalization: Font.MixedCase
-                        implicitHeight: 36
-                        focusPolicy: Qt.NoFocus
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Ask %1 to start a new agent (Ctrl+N)").arg(backend.target)
-                        onClicked: newAgentDialog.open()
-                    }
-                    // Phone access over Tailscale (v0.10): muted while off,
-                    // red while on but not reachable.
-                    Button {
-                        text: "📱"
-                        flat: true
-                        implicitWidth: 36
-                        implicitHeight: 36
-                        focusPolicy: Qt.NoFocus
-                        opacity: backend.phone.enabled ? 1 : 0.45
-                        Material.foreground: backend.phone.enabled && !backend.phone.reachable ? theme.red : theme.foreground
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Phone access: %1").arg(backend.phone.status)
-                        onClicked: phoneDialog.open()
-                        Rectangle {
-                            visible: backend.phone.enabled
-                            width: 7; height: 7; radius: 3.5
-                            anchors { right: parent.right; top: parent.top; margins: 6 }
-                            color: backend.phone.reachable ? theme.green : theme.red
-                        }
-                    }
-                    // Desktop notifications on or off (v0.8).
-                    Button {
-                        visible: backend.notificationsAvailable
-                        text: backend.notifications ? "🔔" : "🔕"
-                        flat: true
-                        implicitWidth: 36
-                        implicitHeight: 36
-                        focusPolicy: Qt.NoFocus
-                        Material.foreground: backend.notifications ? theme.foreground : theme.muted
-                        ToolTip.visible: hovered
-                        ToolTip.text: backend.notifications ? qsTr("Desktop notifications are on (not while this window has the focus, or in Do Not Disturb). Click to turn them off.")
-                                                            : qsTr("Desktop notifications are off. Click to turn them on.")
-                        // The backend says on/off, or why it couldn't be kept.
-                        onClicked: backend.notifications = !backend.notifications
+                        Accessible.role: Accessible.Button
+                        Accessible.name: backend.weekly.label
+                        Accessible.onPressAction: usageDialog.open()
+                        HoverHandler { id: weeklyHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler { onTapped: usageDialog.open() }
+                        ToolTip.visible: weeklyHover.hovered
+                        ToolTip.text: backend.weekly.details + "\n" + qsTr("Click or Ctrl+U for the switch and the details.")
+                        ToolTip.delay: 300
                     }
                     Button {
                         id: pendingButton
@@ -502,14 +328,69 @@ ApplicationWindow {
                         Material.foreground: backend.pendingCount > 0 ? theme.yellow : theme.muted
                         onClicked: pendingPopup.opened ? pendingPopup.close() : pendingPopup.open()
                     }
+                    // The menu (v0.21): every view and action in one place. Its
+                    // badge is the Decisions count (Tech proposals among them);
+                    // the dot says something else in it wants a look.
                     Button {
-                        text: "?"
+                        id: burgerButton
+                        // Something beyond the decisions: an update, a restart
+                        // to finish one, Scout alerts, unreadable files, the
+                        // phone on but unreachable.
+                        readonly property bool attention: backend.releases.available || backend.releases.updateState === "installed"
+                                                          || backend.scout.unreadCount > 0
+                                                          || backend.tech.problems.length > 0 || backend.scout.problems.length > 0
+                                                          || (backend.phone.enabled && !backend.phone.reachable)
                         flat: true
-                        implicitWidth: 36
+                        implicitWidth: 56
                         implicitHeight: 36
+                        leftPadding: 8
                         focusPolicy: Qt.NoFocus
-                        Material.foreground: theme.muted
-                        onClicked: win.helpVisible = !win.helpVisible
+                        Accessible.name: qsTr("Menu") + (backend.decisions.count > 0 ? ", " + qsTr("%n decisions waiting", "", backend.decisions.count) : "")
+                                         + (attention ? ", " + qsTr("something else wants a look") : "")
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Decisions, Stories, Team, Tech, Scout, Links, New agent, Phone, Updates… (F10)")
+                        onClicked: burgerMenu.opened ? burgerMenu.close() : burgerMenu.open()
+                        contentItem: Item {
+                            Column {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 2
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 4
+                                Repeater {
+                                    model: 3
+                                    Rectangle { width: 18; height: 2; radius: 1; color: theme.foreground }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            id: burgerBadge
+                            visible: backend.decisions.count > 0
+                            anchors { right: parent.right; rightMargin: 0; top: parent.top; topMargin: 2 }
+                            width: Math.max(18, burgerBadgeText.implicitWidth + 10)
+                            height: 18
+                            radius: 9
+                            color: backend.decisions.blockerCount > 0 ? theme.red : theme.accent
+                            Text {
+                                id: burgerBadgeText
+                                anchors.centerIn: parent
+                                text: backend.decisions.count
+                                color: backend.decisions.blockerCount > 0 ? theme.brightForeground : theme.accentForeground
+                                font.pixelSize: 11
+                                font.weight: Font.Bold
+                            }
+                        }
+                        Rectangle {
+                            visible: burgerButton.attention
+                            anchors { right: parent.right; rightMargin: 5; bottom: parent.bottom; bottomMargin: 3 }
+                            width: 8; height: 8; radius: 4
+                            color: (backend.tech.problems.length > 0 || backend.scout.problems.length > 0
+                                    || (backend.phone.enabled && !backend.phone.reachable)) ? theme.red : theme.accent
+                        }
+                        BurgerMenu {
+                            id: burgerMenu
+                            y: parent.height + 4
+                            x: parent.width - width
+                        }
                     }
                 }
             }
@@ -1179,6 +1060,8 @@ ApplicationWindow {
     PeekDrawer { id: peekDrawer }
     NewAgentDialog { id: newAgentDialog }
     PhoneDialog { id: phoneDialog }
+    UsageDialog { id: usageDialog }
+    UpdatesDialog { id: updatesDialog }
     StoriesDialog { id: storiesDialog }
     TeamDialog { id: teamDialog }
     TechDialog { id: techDialog }
@@ -1260,6 +1143,8 @@ ApplicationWindow {
                         ["Ctrl+T", qsTr("Team (with a team.json)")],
                         ["Ctrl+D", qsTr("Decisions: everything waiting on you")],
                         ["Ctrl+I", qsTr("Links: running services, the tailnet, saved links")],
+                        ["Ctrl+U", qsTr("This PC's share of the weekly limit: the switch and how it's worked out")],
+                        ["F10", qsTr("The menu: every view and action, updates")],
                         ["Ctrl+E", qsTr("Tech: the agents' technology requests")],
                         ["Ctrl+O", qsTr("Scout: opportunities to triage")],
                         ["Esc", qsTr("Close Peek")],

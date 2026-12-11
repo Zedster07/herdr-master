@@ -27,6 +27,9 @@
         <file alias="ScoutDialog.qml">ScoutDialog.qml</file>
         <file alias="DecisionsDialog.qml">DecisionsDialog.qml</file>
         <file alias="LinksDialog.qml">LinksDialog.qml</file>
+        <file alias="UsageDialog.qml">UsageDialog.qml</file>
+        <file alias="BurgerMenu.qml">BurgerMenu.qml</file>
+        <file alias="UpdatesDialog.qml">UpdatesDialog.qml</file>
         <file alias="fitwords.js">fitwords.js</file>
         <file alias="WrapCheckBox.qml">WrapCheckBox.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>

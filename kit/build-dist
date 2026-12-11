@@ -26,55 +26,26 @@ pkg="$(ls "$work"/dashboard/pkgbuild/herdr-master-*-x86_64.pkg.tar.zst)"
 # compressed in the binary, so its sources are checked too.
 mkdir "$work/check"
 bsdtar -xf "$pkg" -C "$work/check"
-# Personal words come from kit/private.json (not committed); home paths and
-# email addresses are always refused.
-# A broken or empty list must stop the build, not shrink the check to nothing.
-words="$(python3 -c '
-import json, sys
-w = json.load(open(sys.argv[1])).get("words")
-if not isinstance(w, list) or not w or not all(isinstance(x, str) and x for x in w):
-    sys.exit("build-dist: kit/private.json: \"words\" must be a non-empty list of strings")
-print("".join(x.replace("\\b", "") + "|" for x in w))' "$repo/kit/private.json")" \
-  || { echo "build-dist: can't read the personal words, so the privacy check can't run" >&2; exit 1; }
-pattern="${words}/home/[A-Za-z0-9_-]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}"
-# Everything compiled into the binary as a resource (QML, JS, the phone
-# page, translations), wherever it sits under src/.
-mapfile -t resources < <(find "$work/dashboard/src" -type f \( -name '*.qml' -o -name '*.js' -o -name '*.json' \
-                                   -o -name '*.html' -o -name '*.css' -o -name '*.svg' -o -name '*.qrc' \
-                                   -o -name '*.ts' -o -name '*.py' -o -name '*.sh' \))
-[ "${#resources[@]}" -gt 10 ] || { echo "build-dist: found only ${#resources[@]} resource files to check" >&2; exit 1; }
 grep -q '^packager = Unknown Packager$' "$work/check/.PKGINFO" || {
   echo "build-dist: set no PACKAGER (it would name you in the package): $(grep '^packager' "$work/check/.PKGINFO")" >&2
   exit 1
 }
 [ "$(find "$work/check" -type f | wc -l)" -gt 10 ] || { echo "build-dist: the extracted package looks empty" >&2; exit 1; }
-# grep exits 1 for "no match" and 2 for an error: an error stops the build,
-# so a check that didn't run never passes.
-scan() { grep "$@"; [ $? -le 1 ] || { echo "build-dist: the privacy check failed to run (grep $*)" >&2; touch "$work/scan-failed"; }; }
-scanned() { [ ! -e "$work/scan-failed" ] || exit 1; }
-found="$( { scan -raoiE "$pattern" "$work/check"
-            scan -oiE "$pattern" "${resources[@]}"; } \
-          | sed "s#$work/##" | grep -v ':/home/you$' \
-          | grep -v '^check/usr/share/licenses/herdr-master/LICENSE:' || true)"   # the author's name, on purpose
-scanned
-if [ -n "$found" ]; then
-  echo "build-dist: personal details in the package:" >&2
-  echo "$found" | sort | uniq -c >&2
-  exit 1
-fi
+# Personal words (kit/private.json), home paths and email addresses: see
+# kit/privacy-scan. It checks the package and every source file; exit 1 is
+# a find, 2 a check that couldn't run, and both stop the build.
+"$work/dashboard/kit/privacy-scan" "$repo/kit/private.json" "$work/check" "$work/dashboard/src" \
+  || { echo "build-dist: the package didn't pass the privacy check (above)" >&2; exit 1; }
 
 # What goes beside the package: the README and the installer (which names
 # the package it installs), checked the same way.
 sed "s/@PKGFILE@/$(basename "$pkg")/" "$work/dashboard/kit/install.sh" >"$work/install.sh"
 grep -q '@PKGFILE@' "$work/install.sh" && { echo "build-dist: install.sh doesn't name the package" >&2; exit 1; }
 [ -s "$work/dashboard/kit/README-FRIEND.md" ] || { echo "build-dist: README-FRIEND.md is missing" >&2; exit 1; }
-found="$(scan -oiHE "$pattern" "$work/install.sh" "$work/dashboard/kit/README-FRIEND.md" | sed "s#$work/##")"
-scanned
-if [ -n "$found" ]; then
-  echo "build-dist: personal details beside the package:" >&2
-  echo "$found" | sort | uniq -c >&2
-  exit 1
-fi
+mkdir "$work/beside"
+cp "$work/install.sh" "$work/dashboard/kit/README-FRIEND.md" "$work/beside/"
+"$work/dashboard/kit/privacy-scan" "$repo/kit/private.json" "$work/beside" "$work/dashboard/src" \
+  || { echo "build-dist: what goes beside the package didn't pass the privacy check (above)" >&2; exit 1; }
 
 mkdir -p "$out"
 cp "$pkg" "$out/"

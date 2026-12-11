@@ -24,6 +24,8 @@
 #include "backend.h"
 #include "decisions.h"
 #include "activelinks.h"
+#include "weekly.h"
+#include "releases.h"
 #include <QTcpServer>
 #include <QCryptographicHash>
 #include <memory>
@@ -347,10 +349,1001 @@ print(a[1], r["status"])
     return path;
 }
 
+
+// A fake GitHub for the update checks (v0.21): answers each path with a
+// fixed response, and counts what was asked.
+struct FakeReleaseFeed {
+    QTcpServer server;
+    QHash<QString, QByteArray> responses;  // path -> full HTTP response
+    QStringList asked;
+    FakeReleaseFeed() {
+        server.listen(QHostAddress::LocalHost);
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [this] {
+            QTcpSocket *s = server.nextPendingConnection();
+            auto buffer = std::make_shared<QByteArray>();
+            QObject::connect(s, &QTcpSocket::readyRead, s, [this, s, buffer] {
+                buffer->append(s->readAll());
+                if (!buffer->contains("\r\n\r\n"))
+                    return;
+                const QString path = QString::fromUtf8(buffer->split(' ').value(1));
+                asked << path + " " + QString::fromUtf8(*buffer).section("\r\n", 1).toLower().section("user-agent: ", 1).section("\r\n", 0, 0);
+                s->write(responses.value(path, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                s->disconnectFromHost();
+            });
+        });
+    }
+    QString url(const QString &path) const { return QString("http://127.0.0.1:%1%2").arg(server.serverPort()).arg(path); }
+    static QByteArray ok(const QByteArray &body, const QByteArray &extra = {}) {
+        return "HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n" + extra + "Connection: close\r\n\r\n" + body;
+    }
+    // A release as GitHub's API gives it, with its three files.
+    // size 0: not given (GitHub always gives it; tests set it where it matters).
+    QByteArray release(const QString &tag, const QString &notes, const QString &assetBase, qint64 size = 0) const {
+        const QString pkg = "herdr-master-" + tag.mid(1) + "-1-x86_64.pkg.tar.zst";
+        QJsonArray assets;
+        for (const QString &name : {QString("install.sh"), pkg, pkg + ".sha256"})
+            assets.append(QJsonObject{{"name", name}, {"browser_download_url", assetBase + name}, {"size", size}});
+        return ok(QJsonDocument(QJsonObject{{"tag_name", tag}, {"body", notes}, {"assets", assets}}).toJson());
+    }
+};
+
 class HerdrMasterTests : public QObject {
     Q_OBJECT
 
 private slots:
+    // v0.20: the statusLine edit keeps everything else in settings.json,
+    // byte for byte, and undoing it gives the same file back.
+    void weeklyStatusLineEdit()
+    {
+        const QByteArray settings =
+            "{\n  \"permissions\": {\n    \"allow\": [\"Bash(ls)\"]\n  },\n  \"model\": \"opus\",\n"
+            "  \"odd\": \"} \\\"statusLine\\\": {\",\n  \"n\": [1, {\"a\": null}]\n}\n";
+        const QByteArray value = Weekly::statusLineValue("/home/u/.local/bin/herdr-master", "/home/u/state", {});
+        QVERIFY(value.contains("--statusline"));
+        QByteArray previous = "junk";
+        QString why;
+        const QByteArray on = Weekly::installStatusLine(settings, value, &previous, &why);
+        QVERIFY2(!on.isEmpty(), qPrintable(why));
+        QVERIFY(previous.isEmpty());
+        const QJsonObject o = QJsonDocument::fromJson(on).object();
+        QCOMPARE(o["statusLine"].toObject()["type"].toString(), QString("command"));
+        QCOMPARE(o["statusLine"].toObject()["command"].toString(),
+                 QString("'/home/u/.local/bin/herdr-master' --statusline '/home/u/state'"));
+        QCOMPARE(o["odd"].toString(), QString("} \"statusLine\": {"));
+        bool gone = true;
+        QCOMPARE(Weekly::uninstallStatusLine(on, value, {}, &why, &gone), settings);
+        QVERIFY(!gone);
+
+        // A status line of the user's own: kept (padding too), put back exactly.
+        const QByteArray mine =
+            "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"~/bin/line.sh\",\n    \"padding\": 2\n  },\n"
+            "  \"theme\": \"dark\"\n}\n";
+        QByteArray prev;
+        QVERIFY(!Weekly::installStatusLine(mine, "null", &prev, &why).isEmpty());
+        const QByteArray chained = Weekly::statusLineValue("/b/herdr-master", "/s", prev);
+        QCOMPARE(QJsonDocument::fromJson(chained).object()["padding"].toInt(), 2);
+        const QByteArray on2 = Weekly::installStatusLine(mine, chained, &prev, &why);
+        QVERIFY(!on2.isEmpty());
+        QCOMPARE(QJsonDocument::fromJson(prev).object()["command"].toString(), QString("~/bin/line.sh"));
+        QCOMPARE(QJsonDocument::fromJson(on2).object()["theme"].toString(), QString("dark"));
+        QCOMPARE(Weekly::uninstallStatusLine(on2, chained, prev, &why, &gone), mine);
+
+        // Empty file, empty object: the key alone; off leaves "{}".
+        for (const QByteArray &empty : {QByteArray(), QByteArray("{}"), QByteArray("  {\n}\n")}) {
+            const QByteArray first = Weekly::installStatusLine(empty, value, &prev, &why);
+            QVERIFY2(!first.isEmpty(), qPrintable(why));
+            QCOMPARE(QJsonDocument::fromJson(first).object().keys(), QStringList{"statusLine"});
+            const QByteArray off = Weekly::uninstallStatusLine(first, value, {}, &why, &gone);
+            QVERIFY(QJsonDocument::fromJson(off).isObject());
+            QVERIFY(QJsonDocument::fromJson(off).object().isEmpty());
+        }
+        // Ours as the last member (moved there by someone): removed cleanly.
+        const QByteArray last = "{\"a\": 1, \"statusLine\": " + value + "}";
+        QCOMPARE(QJsonDocument::fromJson(Weekly::uninstallStatusLine(last, value, {}, &why, &gone)).object(),
+                 QJsonObject({{"a", 1}}));
+
+        // Claude Code saved it in its own layout: still ours, undone.
+        QJsonObject pretty = QJsonDocument::fromJson(on).object();
+        const QByteArray reformatted = QJsonDocument(pretty).toJson(QJsonDocument::Indented);
+        QJsonObject without = pretty;
+        without.remove("statusLine");
+        QCOMPARE(QJsonDocument::fromJson(Weekly::uninstallStatusLine(reformatted, value, {}, &why, &gone)).object(), without);
+        // Changed since: left alone, and said why.
+        const QByteArray changed = Weekly::installStatusLine(settings, "{\"type\":\"command\",\"command\":\"x\"}", &prev, &why);
+        QVERIFY(Weekly::uninstallStatusLine(changed, value, {}, &why, &gone).isEmpty());
+        QVERIFY(!gone);
+        QVERIFY(why.contains("changed"));
+        // Already gone: nothing to do.
+        QVERIFY(Weekly::uninstallStatusLine(settings, value, {}, &why, &gone).isEmpty());
+        QVERIFY(gone);
+        // Not something to edit: refused.
+        why.clear();
+        QVERIFY(Weekly::installStatusLine("{\"a\": ", value, &prev, &why).isEmpty());
+        QVERIFY(!why.isEmpty());
+        why.clear();
+        QVERIFY(Weekly::installStatusLine("[1, 2]", value, &prev, &why).isEmpty());
+        QVERIFY(!why.isEmpty());
+        why.clear();
+        QVERIFY(Weekly::installStatusLine("{\"statusLine\": 1, \"statusLine\": 2}", value, &prev, &why).isEmpty());
+        QVERIFY(why.contains("twice"));
+        // A quote in a path is quoted for the shell.
+        QCOMPARE(QJsonDocument::fromJson(Weekly::statusLineValue("/o'b/h", "/s", {})).object()["command"].toString(),
+                 QString("'/o'\\''b/h' --statusline '/s'"));
+    }
+
+    // v0.20: the recorder keeps new readings, skips repeats for ten minutes,
+    // runs the user's own status line, and says when it can't write.
+    void weeklyRecorder()
+    {
+        QTemporaryDir tmp;
+        const QString state = tmp.path();
+        auto json = [](double pct, qint64 reset) {
+            return QJsonDocument(QJsonObject{{"session_id", "s"},
+                                             {"rate_limits", QJsonObject{{"seven_day", QJsonObject{{"used_percentage", pct}, {"resets_at", reset}}}}}})
+                .toJson(QJsonDocument::Compact);
+        };
+        auto lines = [&] {
+            QFile f(state + "/weekly/readings.jsonl");
+            if (!f.open(QIODevice::ReadOnly))
+                return QList<QByteArray>();
+            return f.readAll().trimmed().split('\n');
+        };
+        QCOMPARE(Weekly::record(json(10, 5000), state, 1000), QByteArray());
+        QCOMPARE(lines().size(), 1);
+        Weekly::record(json(10, 5000), state, 1100);  // same: skipped
+        QCOMPARE(lines().size(), 1);
+        Weekly::record(json(10.5, 5000), state, 1200);  // new figure
+        Weekly::record(json(10.5, 5000), state, 1200 + 600);  // ten minutes on
+        Weekly::record(json(10.5, 9000), state, 1900);  // a new window
+        QCOMPARE(lines().size(), 4);
+        QCOMPARE(QJsonDocument::fromJson(lines().last()).object()["reset"].toInteger(), 9000);
+        // Idle sessions redraw with older figures: lower ones, or last
+        // window's, aren't kept.
+        Weekly::record(json(9, 9000), state, 2000);
+        Weekly::record(json(30, 5000), state, 2001);
+        QCOMPARE(lines().size(), 4);
+        // Without rate limits (API key, first turn): nothing recorded.
+        Weekly::record("{\"session_id\":\"s\"}", state, 3000);
+        Weekly::record("not json", state, 3001);
+        QCOMPARE(lines().size(), 4);
+
+        // The user's own status line gets the same input; its output is printed.
+        const QString script = state + "/line.sh";
+        QFile s(script);
+        QVERIFY(s.open(QIODevice::WriteOnly));
+        s.write("#!/bin/sh\nprintf 'mine:'; cat | wc -c\n");
+        s.close();
+        s.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QFile st(state + "/weekly/statusline.json");
+        QVERIFY(st.open(QIODevice::WriteOnly));
+        st.write(QJsonDocument(QJsonObject{{"installed", "x"},
+                                           {"previous", QString("{\"type\":\"command\",\"command\":\"%1\"}").arg(script)}})
+                     .toJson());
+        st.close();
+        const QByteArray input = json(11, 9000);
+        QCOMPARE(Weekly::record(input, state, 4000).trimmed(), "mine:" + QByteArray::number(input.size()));
+
+        // Can't write: the error is kept for the app, then cleared by a good run.
+        QFile::remove(state + "/weekly/readings.jsonl");
+        QVERIFY(QDir().mkpath(state + "/weekly/readings.jsonl"));
+        Weekly::record(json(12, 9000), state, 5000);
+        QFile e(state + "/weekly/recorder-error.txt");
+        QVERIFY(e.open(QIODevice::ReadOnly));
+        QVERIFY(e.readAll().contains("can't write"));
+        e.close();
+        QDir(state + "/weekly/readings.jsonl").removeRecursively();
+        Weekly::record(json(12, 9000), state, 5100);
+        QVERIFY(!QFile::exists(state + "/weekly/recorder-error.txt"));
+    }
+
+    // v0.20: calibration pairs readings that rose >= 2 points within a
+    // window and takes a high percentile of local-use-per-point.
+    void weeklyCalibrate()
+    {
+        const qint64 now = 100 * 86400;
+        // This PC uses 1.0 per hour, all the time.
+        auto local = [](qint64 a, qint64 b) { return (b - a) / 3600.0; };
+        QList<Weekly::Reading> r;
+        // Too few pairs: no estimate, but they're counted.
+        r << Weekly::Reading{now - 10 * 3600, 10, 1} << Weekly::Reading{now - 8 * 3600, 12, 1};
+        Weekly::Calibration c = Weekly::calibrate(r, local, now);
+        QCOMPARE(c.pairs, 1);
+        QCOMPARE(c.perPercent, 0.0);
+        QCOMPARE(c.low, 1.0);  // 2 hours of use over 2 points
+
+        // Six pairs where this PC alone drove the rise (1.0 per point) and
+        // four where another laptop doubled or quadrupled it.
+        r.clear();
+        qint64 t = now - 20 * 86400;
+        double pct = 0;
+        for (int k = 0; k < 10; ++k) {
+            r << Weekly::Reading{t, pct, 7};
+            const double rise = k < 6 ? 4 : (k < 8 ? 8 : 16);
+            t += 4 * 3600;
+            pct += rise;
+        }
+        r << Weekly::Reading{t, pct, 7};
+        std::reverse(r.begin(), r.end());  // any order
+        c = Weekly::calibrate(r, local, now);
+        QCOMPARE(c.pairs, 10);
+        QCOMPARE(c.perPercent, 1.0);
+        QCOMPARE(c.low, 0.25);
+        QCOMPARE(c.high, 1.0);
+        QCOMPARE(c.nearTop, 6);
+
+        // Not paired: across a reset, after the figure fell, over 12 hours
+        // apart, or older than four weeks.
+        const qint64 A = 1000000, B = 2000000;  // two weekly windows
+        auto pairs = [&](QList<Weekly::Reading> list) { return Weekly::calibrate(list, local, now).pairs; };
+        QCOMPARE(pairs({{now - 30 * 86400, 0, A}, {now - 30 * 86400 + 3600, 5, A}}), 0);  // older than four weeks
+        QCOMPARE(pairs({{now - 9000, 50, A}, {now - 8000, 60, B}}), 0);                    // across a reset
+        QCOMPARE(pairs({{now - 9000, 10, A}, {now - 8000, 1, A}, {now - 7000, 2, A}}), 0);  // fell, then too little
+        QCOMPARE(pairs({{now - 14 * 3600, 3, A}, {now - 3600, 9, A}}), 0);                  // over 12 hours apart
+        QCOMPARE(pairs({{now - 9000, 10, A}, {now - 8000, 11.5, A}}), 0);                   // under 2 points
+        QCOMPARE(pairs({{now - 9000, 10, A}, {now - 8000, 12, A}}), 1);                     // just enough
+        QCOMPARE(pairs({{now + 60, 10, A}, {now + 120, 12, A}}), 0);                        // in the future
+        // Stale figures from idle sessions, interleaved with fresh ones,
+        // make no pairs of their own (as seen live: 49, 58, 68, 67, 58…).
+        {
+            QList<Weekly::Reading> mixed;
+            for (int k = 0; k < 6; ++k)
+                mixed << Weekly::Reading{now - 9000 + k, double(k % 2 ? 58 : 68), A} << Weekly::Reading{now - 9000 + k, 49, A};
+            QCOMPARE(pairs(mixed), 0);
+            mixed << Weekly::Reading{now - 3600, 70, A} << Weekly::Reading{now - 3500, 69, A}  // 69: stale
+                  << Weekly::Reading{now - 3000, 60, A - 7 * 86400};                          // last window's
+            QCOMPARE(pairs(mixed), 1);  // 68 → 70
+        }
+        // The anchor slides while the figure stands still: a long idle
+        // stretch before a rise doesn't count against the pair.
+        r.clear();
+        r << Weekly::Reading{now - 20 * 3600, 5, 1} << Weekly::Reading{now - 3 * 3600, 5, 1}
+          << Weekly::Reading{now - 1 * 3600, 7, 1};
+        c = Weekly::calibrate(r, local, now);
+        QCOMPARE(c.pairs, 1);
+        QCOMPARE(c.low, 1.0);
+    }
+
+    // v0.20: the switch end to end, with fake settings, transcripts and
+    // readings: on, "calibrating…", then today's share; off restores.
+    // Look for updates (v0.21) against a fake release feed: every outcome.
+    Releases::Config releaseConfig(const FakeReleaseFeed &feed, const QString &current, const QString &state)
+    {
+        Releases::Config c;
+        c.current = current;
+        c.apiUrl = feed.url("/repos/x/y/releases/latest");
+        c.downloadPrefix = feed.url("/download/");
+        c.stateDir = state;
+        c.cacheDir = state + "/cache";
+        c.firstCheckDelayMs = 3600 * 1000;  // no quiet check unless a test wants one
+        return c;
+    }
+
+    void releasesCompareVersions()
+    {
+        bool ok = false;
+        QCOMPARE(Releases::compareVersions("0.20.1", "v0.21.0", &ok), -1);
+        QVERIFY(ok);
+        QCOMPARE(Releases::compareVersions("0.21.0", "0.21.0"), 0);
+        QCOMPARE(Releases::compareVersions("0.21.0", "0.20.10"), 1);
+        QCOMPARE(Releases::compareVersions("0.9.0", "0.10.0"), -1);  // numbers, not text
+        Releases::compareVersions("0.21", "0.21.0", &ok);
+        QVERIFY(!ok);
+        Releases::compareVersions("0.21.0-beta", "0.21.0", &ok);
+        QVERIFY(!ok);
+    }
+
+    void releasesCheckOutcomes()
+    {
+        QTemporaryDir dir;
+        FakeReleaseFeed feed;
+        const QString api = "/repos/x/y/releases/latest";
+
+        // Update available, with its notes.
+        feed.responses[api] = feed.release("v0.22.0", "Faster cards.\nFixes the phone page.", feed.url("/download/"));
+        {
+            Releases r(releaseConfig(feed, "0.21.0", dir.path()));
+            QCOMPARE(r.state(), QString());
+            r.check();
+            QCOMPARE(r.state(), QString("checking"));
+            QTRY_COMPARE(r.state(), QString("available"));
+            QVERIFY(r.available());
+            QCOMPARE(r.latest(), QString("0.22.0"));
+            QCOMPARE(r.notes(), QString("Faster cards.\nFixes the phone page."));
+            QVERIFY2(r.message().contains("Update available: 0.22.0"), qPrintable(r.message()));
+            QVERIFY(r.checkedAt() > 0);
+            // Nothing about the user: the app's name and version only.
+            QCOMPARE(feed.asked.last(), api + " herdr-master/0.21.0");
+        }
+        // Remembered across a restart, and compared with the build that runs then.
+        {
+            Releases same(releaseConfig(feed, "0.21.0", dir.path()));
+            QCOMPARE(same.state(), QString("available"));
+            QCOMPARE(same.notes(), QString("Faster cards.\nFixes the phone page."));
+            Releases updated(releaseConfig(feed, "0.22.0", dir.path()));
+            QCOMPARE(updated.state(), QString("current"));
+            QVERIFY(!updated.available());
+        }
+        // Up to date.
+        feed.responses[api] = feed.release("v0.21.0", "Same.", feed.url("/download/"));
+        {
+            Releases r(releaseConfig(feed, "0.21.0", dir.path()));
+            r.check();
+            QTRY_COMPARE(r.state(), QString("current"));
+            QVERIFY(!r.available());
+            QVERIFY2(r.message().startsWith("Up to date"), qPrintable(r.message()));
+            QCOMPARE(r.update(), QString("There's no update to install: look for updates first."));
+        }
+        // This build is newer than the release: never a downgrade.
+        feed.responses[api] = feed.release("v0.20.1", "Old.", feed.url("/download/"));
+        {
+            Releases r(releaseConfig(feed, "0.21.0", dir.path()));
+            r.check();
+            QTRY_COMPARE(r.state(), QString("ahead"));
+            QVERIFY(!r.available());
+            QVERIFY2(r.message().contains("Up to date (this build, 0.21.0, is newer than the release, 0.20.1)"), qPrintable(r.message()));
+            QVERIFY(!r.update().isEmpty());
+            QCOMPARE(r.updateState(), QString());
+        }
+        // A renamed repo: GitHub redirects, on its own host.
+        feed.responses["/repos/x/old/releases/latest"] = "HTTP/1.1 301 Moved\r\nLocation: " + feed.url(api).toUtf8() + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        {
+            Releases::Config moved = releaseConfig(feed, "0.21.0", dir.path());
+            moved.apiUrl = feed.url("/repos/x/old/releases/latest");
+            Releases r(moved);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("ahead"));
+        }
+        // Rate-limited, said plainly.
+        feed.responses[api] = "HTTP/1.1 403 rate limit exceeded\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1999999999\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        {
+            Releases r(releaseConfig(feed, "0.21.0", dir.path()));
+            r.check();
+            QTRY_COMPARE(r.state(), QString("error"));
+            QVERIFY2(r.message().contains("limit for checks without an account"), qPrintable(r.message()));
+        }
+        // No release yet.
+        feed.responses.remove(api);
+        {
+            Releases r(releaseConfig(feed, "0.21.0", dir.path()));
+            r.check();
+            QTRY_COMPARE(r.state(), QString("error"));
+            QVERIFY2(r.message().contains("No release"), qPrintable(r.message()));
+        }
+        // A tag it doesn't understand.
+        feed.responses[api] = feed.release("vnext", "", feed.url("/download/"));
+        {
+            Releases r(releaseConfig(feed, "0.21.0", dir.path()));
+            r.check();
+            QTRY_COMPARE(r.state(), QString("error"));
+            QVERIFY2(r.message().contains("didn't name a version"), qPrintable(r.message()));
+        }
+    }
+
+    void releasesOffline()
+    {
+        QTemporaryDir dir;
+        FakeReleaseFeed feed;
+        feed.responses["/repos/x/y/releases/latest"] = feed.release("v0.22.0", "New.", feed.url("/download/"));
+        {
+            Releases r(releaseConfig(feed, "0.21.0", dir.path()));
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+        }
+        const quint16 port = feed.server.serverPort();
+        feed.server.close();  // nothing answers any more
+        Releases::Config c = releaseConfig(feed, "0.21.0", dir.path());
+        c.apiUrl = QString("http://127.0.0.1:%1/repos/x/y/releases/latest").arg(port);
+        {
+            // Asked by the user: the error, plainly.
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("error"));
+            QVERIFY2(r.message().contains("Couldn't reach GitHub"), qPrintable(r.message()));
+            QVERIFY2(r.message().contains("offline"), qPrintable(r.message()));
+        }
+        {
+            // The quiet daily check failing keeps the update found before.
+            c.firstCheckDelayMs = 0;
+            c.dailyMs = 0;
+            Releases r(c);
+            QCOMPARE(r.state(), QString("available"));
+            QVERIFY(r.available());  // a quiet check shows nothing while it asks
+            QTRY_VERIFY(r.message().contains("The last daily check failed"));
+            QCOMPARE(r.state(), QString("available"));
+            QVERIFY(r.available());
+            // Failing again doesn't add to the message.
+            const QString once = r.message();
+            QMetaObject::invokeMethod(&r, "quietCheck");  // as the hourly timer does
+            QTest::qWait(500);
+            QCOMPARE(r.message(), once);
+            QCOMPARE(r.message().count("The last daily check failed"), 1);
+        }
+        {
+            // A clock that was wrong (a time in the future) doesn't stop the daily check.
+            QFile f(dir.path() + "/update-check.json");
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+            f.close();
+            o["checkedAt"] = QDateTime::currentMSecsSinceEpoch() + 365LL * 24 * 3600 * 1000;
+            write(dir.path() + "/update-check.json", QJsonDocument(o).toJson());
+            Releases r(c);
+            QVERIFY(r.checkedAt() <= QDateTime::currentMSecsSinceEpoch());
+            write(dir.path() + "/update-check.json", "{broken");
+            Releases broken(c);
+            QVERIFY2(broken.message().contains("couldn't be read"), qPrintable(broken.message()));
+            QCOMPARE(broken.state(), QString());
+        }
+        {
+            // Checks off (as in the self-test): says so, asks nothing.
+            Releases::Config off = c;
+            off.apiUrl.clear();
+            Releases r(off);
+            QVERIFY(!r.enabled());
+            r.check();
+            QCOMPARE(r.state(), QString("error"));
+        }
+    }
+
+    void releasesUpdateRunsTheInstallerInATerminal()
+    {
+        QTemporaryDir dir;
+        FakeReleaseFeed feed;
+        const QString api = "/repos/x/y/releases/latest";
+        const QByteArray pkgBytes = "not really a package";
+        const QString pkg = "herdr-master-0.22.0-1-x86_64.pkg.tar.zst";
+        const QByteArray sum = QCryptographicHash::hash(pkgBytes, QCryptographicHash::Sha256).toHex() + "  " + pkg.toUtf8() + "\n";
+        feed.responses[api] = feed.release("v0.22.0", "New.", feed.url("/download/"));
+        feed.responses["/download/" + pkg] = FakeReleaseFeed::ok(pkgBytes);
+        feed.responses["/download/" + pkg + ".sha256"] = FakeReleaseFeed::ok(sum);
+        // The fake installer records that it ran, and where.
+        feed.responses["/download/install.sh"] = FakeReleaseFeed::ok("pwd > ran-here\nexit 0\n");
+        // The fake terminal runs the command it's given, with no keyboard.
+        const QString terminal = dir.path() + "/terminal";
+        {
+            QFile t(terminal);
+            QVERIFY(t.open(QIODevice::WriteOnly));
+            t.write("#!/bin/bash\necho \"$@\" > \"$(dirname \"$0\")/terminal-args\"\n\"$@\" </dev/null >/dev/null 2>&1\n");
+            t.close();
+            QVERIFY(t.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        Releases::Config c = releaseConfig(feed, "0.21.0", dir.path());
+        c.terminal = terminal;
+        // The package's binary (a fake: it records how it was started).
+        c.installed = dir.path() + "/installed";
+        c.running = dir.path() + "/running";
+        write(c.installed, QString("#!/bin/sh\n[ \"$1\" = --version ] && { cat '%1/installed-version'; exit 0; }\n"
+                                   "echo \"$1\" >> '%1/installed-calls'\n").arg(dir.path()).toUtf8());
+        write(dir.path() + "/installed-version", "herdr-master 0.22.0\n");
+        QFile::setPermissions(c.installed, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        write(c.running, "");
+        {
+            Releases::Config same = c;
+            same.running = same.installed;
+            QCOMPARE(Releases(same).elsewhere(), QString());
+        }
+        {
+            Releases r(c);
+            QCOMPARE(r.update(), QString("There's no update to install: look for updates first."));
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QCOMPARE(r.updateState(), QString("downloading"));
+            QCOMPARE(r.update(), QString("An update is already running."));
+            QTRY_COMPARE_WITH_TIMEOUT(r.updateState(), QString("installed"), 10000);
+            QVERIFY2(r.updateMessage().contains("0.22.0 is installed"), qPrintable(r.updateMessage()));
+            const QStringList dirs = QDir(dir.path() + "/cache").entryList({"update-0.22.0-*"}, QDir::Dirs);
+            QCOMPARE(dirs.size(), 1);
+            const QString updateDir = dir.path() + "/cache/" + dirs.first();
+            QVERIFY(QFile::exists(updateDir + "/ran-here"));
+            QCOMPARE(QFileInfo(updateDir).permissions() & (QFile::ReadOther | QFile::ReadGroup), QFile::Permissions());
+            QFile args(dir.path() + "/terminal-args");
+            QVERIFY(args.open(QIODevice::ReadOnly));
+            QCOMPARE(args.readAll().trimmed(), ("bash " + updateDir + "/run-update.sh").toUtf8());
+            // Restart: the installed build's self-test, then it starts and this one quits.
+            QSignalSpy quit(&r, &Releases::quitRequested);
+            r.restart();
+            QVERIFY(r.restarting());
+            QTRY_COMPARE(quit.size(), 1);
+            QFile calls(dir.path() + "/installed-calls");
+            QTRY_VERIFY(calls.exists() && QFileInfo(calls).size() > 20);
+            QVERIFY(calls.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(calls.readAll()).trimmed(), QString("--self-test\n--relaunched"));
+            // A user build elsewhere is named: the package won't replace it.
+            QVERIFY(r.elsewhere().contains(dir.path() + "/running"));
+        }
+        // The installer failing is said, and nothing is offered to restart.
+        feed.responses["/download/install.sh"] = FakeReleaseFeed::ok("exit 3\n");
+        {
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QTRY_COMPARE_WITH_TIMEOUT(r.updateState(), QString("failed"), 10000);
+            QVERIFY2(r.updateMessage().contains("exit 3"), qPrintable(r.updateMessage()));
+            r.restart();
+            QVERIFY(!r.restarting());
+        }
+        // The installer says it worked, but the installed app isn't the new version.
+        feed.responses["/download/install.sh"] = FakeReleaseFeed::ok("exit 0\n");
+        write(dir.path() + "/installed-version", "herdr-master 0.21.0\n");
+        {
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QTRY_COMPARE_WITH_TIMEOUT(r.updateState(), QString("failed"), 10000);
+            QVERIFY2(r.updateMessage().contains("is version 0.21.0, not 0.22.0"), qPrintable(r.updateMessage()));
+        }
+        // The window closed or Ctrl+C: said as such.
+        feed.responses["/download/install.sh"] = FakeReleaseFeed::ok("kill -INT $PPID; sleep 1\n");
+        {
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QTRY_COMPARE_WITH_TIMEOUT(r.updateState(), QString("failed"), 10000);
+            QVERIFY2(r.updateMessage().contains("stopped before it finished"), qPrintable(r.updateMessage()));
+        }
+        // No terminal opened: Stop waiting gives Update back.
+        {
+            Releases::Config none = c;
+            none.terminal = "/bin/true";
+            Releases r(none);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QTRY_COMPARE(r.updateState(), QString("installing"));
+            r.cancelUpdate();
+            QCOMPARE(r.updateState(), QString());
+            QCOMPARE(r.update(), QString());
+        }
+        // A file shorter than GitHub says is incomplete.
+        feed.responses[api] = feed.release("v0.22.0", "New.", feed.url("/download/"), 999);
+        {
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QTRY_COMPARE(r.updateState(), QString("failed"));
+            QVERIFY2(r.updateMessage().contains("incomplete"), qPrintable(r.updateMessage()));
+        }
+        feed.responses[api] = feed.release("v0.22.0", "New.", feed.url("/download/"));
+        // A damaged download never reaches the terminal.
+        QFile::remove(dir.path() + "/terminal-args");
+        feed.responses["/download/" + pkg] = FakeReleaseFeed::ok("damaged");
+        {
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QTRY_COMPARE(r.updateState(), QString("failed"));
+            QVERIFY2(r.updateMessage().contains("doesn't match its checksum"), qPrintable(r.updateMessage()));
+            QVERIFY(!QFile::exists(dir.path() + "/terminal-args"));
+        }
+        // A missing file is a failed download, not an install.
+        feed.responses.remove("/download/" + pkg + ".sha256");
+        {
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QCOMPARE(r.update(), QString());
+            QTRY_COMPARE(r.updateState(), QString("failed"));
+            QVERIFY2(r.updateMessage().contains("Downloading " + pkg + ".sha256 failed"), qPrintable(r.updateMessage()));
+            QVERIFY(!QFile::exists(dir.path() + "/terminal-args"));
+        }
+        // Files from anywhere but the project's releases are refused.
+        feed.responses[api] = feed.release("v0.22.0", "New.", feed.url("/elsewhere/"));
+        {
+            Releases r(c);
+            r.check();
+            QTRY_COMPARE(r.state(), QString("available"));
+            QVERIFY(!r.update().isEmpty());
+            QCOMPARE(r.updateState(), QString("failed"));
+            QVERIFY2(r.updateMessage().contains("outside the project's releases"), qPrintable(r.updateMessage()));
+        }
+    }
+
+    // The shareable package's privacy check (kit/privacy-scan, run by
+    // kit/build-dist): compiled noise that looks like an address passes;
+    // real addresses, home paths and private words anywhere don't.
+    void privacyScanTellsNoiseFromAddresses()
+    {
+        const QString script = QDir(QCoreApplication::applicationDirPath()).filePath("../../kit/privacy-scan");
+        QVERIFY(QFile::exists(script));
+        QTemporaryDir dir;
+        write(dir.filePath("private.json"), R"({"words": ["zorblax", "\\bquim\\b"]})");
+        auto scan = [&](const QString &privateFile = {}) {
+            QProcess p;
+            p.start("bash", {script, privateFile.isEmpty() ? dir.filePath("private.json") : privateFile,
+                             dir.filePath("pkg"), dir.filePath("src")});
+            p.waitForFinished(30000);
+            return std::make_pair(p.exitCode(), QString::fromUtf8(p.readAllStandardError()));
+        };
+        auto reset = [&] {
+            QDir(dir.filePath("pkg")).removeRecursively();
+            QDir(dir.filePath("src")).removeRecursively();
+            for (int i = 0; i < 11; ++i)
+                write(dir.filePath(QString("src/View%1.qml").arg(i)), "Item { }\n");
+            write(dir.filePath("src/main.cpp"), "int main() { return 0; }\n");
+            write(dir.filePath("pkg/usr/share/applications/herdr-master.desktop"), "Exec=herdr-master\nComment=See /home/you\n");
+            // A compiled file (made up: a real one, like /usr/bin/true, carries real
+            // addresses), with the kind of run that stopped the 0.21.0 build.
+            write(dir.filePath("pkg/usr/bin/herdr-master"), QByteArray("\x7f" "ELF\x02\x01\x01", 7) + QByteArray(64, '\0')
+                  + QByteArray("\x01\x02Q", 3) + "@c6.EOO" + QByteArray(64, '\0'));
+        };
+        // Built here, so kit/publish's own scan of the committed files doesn't stop on them.
+        const QByteArray address = QByteArray("someone") + "@gm" + "ail.com";
+        const QByteArray home = QByteArray("/ho") + "me/alice";
+        auto plant = [&](const QString &file, const QByteArray &data) {
+            QFile f(dir.filePath(file));
+            QVERIFY(f.open(QIODevice::Append));
+            f.write(data);
+        };
+
+        reset();
+        auto [code, err] = scan();
+        QVERIFY2(code == 0, qPrintable(err));
+
+        // An address in a resource (compiled into the binary) fails, whatever its case.
+        plant("src/View3.qml", "Text { text: \"" + address.toUpper() + "\" }\n");
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        QVERIFY2(err.contains("source: View3.qml:" + address.toUpper()), qPrintable(err));
+        // In the C++.
+        reset();
+        plant("src/main.cpp", "// mail " + address + "\n");
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        // In the binary's strings.
+        reset();
+        plant("pkg/usr/bin/herdr-master", QByteArray(1, '\0') + "contact " + address + QByteArray(1, '\0'));
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        QVERIFY2(err.contains(address), qPrintable(err));
+        // Upper case, or run on into more letters: still caught.
+        reset();
+        plant("pkg/usr/bin/herdr-master", QByteArray(1, '\0') + "Bob" + "@Example.COMX" + QByteArray(1, '\0'));
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        // A data file with a NUL (UTF-16, say) gets the full check, single letter and all.
+        reset();
+        write(dir.filePath("pkg/usr/share/herdr-master/data.bin"), QByteArray("x\0Q", 3) + "@c6.EOO" + QByteArray(1, '\0'));
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        // A private word or a home path in the binary's raw bytes, in any case.
+        reset();
+        plant("pkg/usr/bin/herdr-master", QByteArray("\x01ZorBlax\x02", 9));
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        reset();
+        plant("pkg/usr/bin/herdr-master", "\x01" + home + "\x02");
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        // In a text file of the package: the full check.
+        reset();
+        plant("pkg/usr/share/applications/herdr-master.desktop", "Comment=Ask x@Example.COM\n");
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 1);
+        // A check that can't run is never a pass.
+        reset();
+        write(dir.filePath("broken.json"), "{\"words\": []}");
+        std::tie(code, err) = scan(dir.filePath("broken.json"));
+        QCOMPARE(code, 2);
+        QDir(dir.filePath("src")).removeRecursively();
+        write(dir.filePath("src/one.qml"), "Item {}\n");
+        std::tie(code, err) = scan();
+        QCOMPARE(code, 2);
+    }
+
+    void weeklyEndToEnd()
+    {
+        QTemporaryDir tmp;
+        const QString state = tmp.path() + "/state", projects = tmp.path() + "/projects",
+                      settingsPath = tmp.path() + "/claude/settings.json", binary = tmp.path() + "/bin/herdr-master";
+        QDir().mkpath(projects + "/-p/s1/subagents");
+        QDir().mkpath(tmp.path() + "/claude");
+        QDir().mkpath(tmp.path() + "/bin");
+        const QByteArray original = "{\n  \"model\": \"opus\",\n  \"theme\": \"dark\"\n}\n";
+        auto write = [](const QString &path, const QByteArray &data) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(data);
+        };
+        write(settingsPath, original);
+        const QDateTime noon(QDate(2026, 12, 10), QTime(12, 0));
+        const qint64 now = noon.toSecsSinceEpoch();
+        // Opus 5.5 input is $4 per million: 250k input tokens = 1.0.
+        auto call = [](const QString &id, qint64 t, const char *model = "claude-opus-5-5") {
+            return QJsonDocument(QJsonObject{{"type", "assistant"}, {"requestId", "r-" + id},
+                                             {"timestamp", QDateTime::fromSecsSinceEpoch(t).toUTC().toString(Qt::ISODateWithMs)},
+                                             {"message", QJsonObject{{"id", id}, {"model", model},
+                                                                     {"usage", QJsonObject{{"input_tokens", 250000}, {"output_tokens", 0}}}}}})
+                       .toJson(QJsonDocument::Compact) + "\n";
+        };
+        QByteArray main, sub;
+        // One call an hour from 20 days ago; the same id twice (a block per line).
+        for (qint64 t = now - 20 * 86400 + 1800; t < now; t += 3600)
+            main += call("m" + QString::number(t), t) + call("m" + QString::number(t), t);
+        main += call("synthetic", now - 60, "<synthetic>");
+        main += call("unknown", now - 60, "gpt-9");
+        main += "{\"type\":\"user\",\"message\":{\"content\":\"\\\"type\\\":\\\"assistant\\\" \\\"usage\\\"\"}}\n";
+        // A subagent copy of a call already counted (a fork): once.
+        sub += call("m" + QString::number(now - 1800), now - 1800);
+        write(projects + "/-p/s1.jsonl", main);
+        write(projects + "/-p/s1/subagents/a.jsonl", sub);
+
+        Weekly w(Weekly::Config{state, settingsPath, projects, binary});
+        w.setNow(now);
+        QCOMPARE(w.state(), QString("off"));
+        QCOMPARE(w.label(), QString("weekly %: off"));
+        // The installed app must be there for the status line to run it.
+        QVERIFY(w.setEnabled(true).contains("Install it first"));
+        QVERIFY(!w.enabled());
+        write(binary, "#!/bin/sh\n");
+        QFile(binary).setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QCOMPARE(w.setEnabled(true), QString());
+        QVERIFY(w.enabled());
+        QFile sf(settingsPath);
+        QVERIFY(sf.open(QIODevice::ReadOnly));
+        const QJsonObject on = QJsonDocument::fromJson(sf.readAll()).object();
+        sf.close();
+        QVERIFY(on["statusLine"].toObject()["command"].toString().contains("--statusline '" + state + "'"));
+        QCOMPARE(on["theme"].toString(), QString("dark"));
+        QCOMPARE(QDir(state + "/weekly").entryList({"claude-settings.*.json"}).size(), 1);
+        QTRY_VERIFY(!w.reading());
+        QCOMPARE(w.state(), QString("calibrating"));
+        QCOMPARE(w.label(), QString("this PC today: calibrating…"));
+        QVERIFY(w.details().contains("0 of 5"));
+        QVERIFY(w.details().contains("No reading"));
+        QVERIFY(w.details().contains("250000 tokens"));  // gpt-9, left out
+
+        // Readings: every 4 hours the account rose 4 points (this PC alone:
+        // 4 hours of use = 4.0, so 1.0 per point).
+        QByteArray readings;
+        double pct = 0;
+        for (qint64 t = now - 6 * 86400; t <= now - 86400; t += 4 * 3600, pct += 4)
+            readings += QJsonDocument(QJsonObject{{"t", t}, {"pct", pct}, {"reset", now + 86400}}).toJson(QJsonDocument::Compact) + "\n";
+        write(state + "/weekly/readings.jsonl", readings);
+        w.refresh();
+        QTRY_VERIFY(!w.reading());
+        QCOMPARE(w.state(), QString("ready"));
+        // Today since local midnight: 12 calls (00:30 … 11:30) = 12.0 → 12%.
+        QCOMPARE(w.todayPercent(), 12.0);
+        QCOMPARE(w.label(), QString("this PC today: ≈ 12% of weekly"));
+        QVERIFY(w.details().contains("Account (every laptop)"));
+        QVERIFY(w.problem().isEmpty());
+
+        // Someone changed the status line: said, and off leaves it alone.
+        QVERIFY(sf.open(QIODevice::ReadOnly));
+        QByteArray edited = sf.readAll();
+        sf.close();
+        const QByteArray mine = edited;
+        edited.replace("--statusline", "--statusline --x");
+        write(settingsPath, edited);
+        w.refresh();
+        QTRY_VERIFY(w.problem().contains("no longer runs"));
+        // Off still works, and leaves their status line alone.
+        QVERIFY(w.setEnabled(false).startsWith("Turned off."));
+        QVERIFY(!w.enabled());
+        QVERIFY(sf.open(QIODevice::ReadOnly));
+        QCOMPARE(sf.readAll(), edited);
+        sf.close();
+        // Ours again, as a restarted app finds it: off restores the file exactly.
+        write(settingsPath, mine);
+        QFile::remove(state + "/weekly/statusline.json");
+        QJsonObject st{{"installed", QString::fromUtf8(QJsonDocument(on["statusLine"].toObject()).toJson(QJsonDocument::Compact))},
+                       {"settings", settingsPath}, {"at", "2026-12-10T00:00:00"}};
+        write(state + "/weekly/statusline.json", QJsonDocument(st).toJson());
+        Weekly w2(Weekly::Config{state, settingsPath, projects, binary});
+        QVERIFY(w2.enabled());
+        QTRY_VERIFY(!w2.reading());
+        QCOMPARE(w2.setEnabled(false), QString());
+        QVERIFY(!w2.enabled());
+        QVERIFY(sf.open(QIODevice::ReadOnly));
+        QCOMPARE(sf.readAll(), original);
+        sf.close();
+        QCOMPARE(w2.state(), QString("off"));
+        QVERIFY(!QFile::exists(state + "/weekly/statusline.json"));
+        // On again in a new app: it starts on.
+        QCOMPARE(w.setEnabled(true), QString());
+        Weekly again(Weekly::Config{state, settingsPath, projects, binary});
+        QVERIFY(again.enabled());
+        QTRY_VERIFY(!again.reading() && again.state() != "reading");
+    }
+
+    // v0.20, from the reviews: Claude Code's own layout, a recorder left
+    // over from before, toggling during a read, backups, a missing app.
+    void weeklySafety()
+    {
+        QTemporaryDir tmp;
+        const QString state = tmp.path() + "/state", projects = tmp.path() + "/projects",
+                      settingsPath = tmp.path() + "/settings.json", binary = tmp.path() + "/herdr-master";
+        QDir().mkpath(projects + "/-p");
+        auto write = [](const QString &path, const QByteArray &data) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(data);
+        };
+        auto read = [](const QString &path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        write(binary, "#!/bin/sh\n");
+        QFile(binary).setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        // Plenty of transcript, so a read takes a moment.
+        QByteArray lines;
+        const qint64 now = QDateTime::currentSecsSinceEpoch();
+        for (int k = 0; k < 20000; ++k)
+            lines += QJsonDocument(QJsonObject{{"type", "assistant"}, {"requestId", "r"},
+                                               {"timestamp", QDateTime::fromSecsSinceEpoch(now - k * 60).toUTC().toString(Qt::ISODateWithMs)},
+                                               {"message", QJsonObject{{"id", QString("m%1").arg(k)}, {"model", "claude-opus-5-5"},
+                                                                       {"usage", QJsonObject{{"input_tokens", 1000}}}}}})
+                         .toJson(QJsonDocument::Compact) + "\n";
+        write(projects + "/-p/s.jsonl", lines);
+        const QByteArray original = "{\n  \"theme\": \"dark\"\n}\n";
+        write(settingsPath, original);
+
+        Weekly w(Weekly::Config{state, settingsPath, projects, binary});
+        // Off and on while the first read runs: no crash, and the state follows.
+        QCOMPARE(w.setEnabled(true), QString());
+        QVERIFY(w.reading());
+        QCOMPARE(w.state(), QString("reading"));
+        QCOMPARE(w.setEnabled(false), QString());
+        QCOMPARE(w.state(), QString("off"));
+        QCOMPARE(w.setEnabled(true), QString());
+        QTRY_VERIFY(!w.reading());
+        QCOMPARE(w.state(), QString("calibrating"));
+        QCOMPARE(read(settingsPath).contains("--statusline"), true);
+
+        // Claude Code saved the file in its own layout: off still restores it.
+        QJsonObject o = QJsonDocument::fromJson(read(settingsPath)).object();
+        o["model"] = "opus";
+        write(settingsPath, QJsonDocument(o).toJson(QJsonDocument::Indented));
+        QVERIFY(w.problem().isEmpty() || !w.problem().contains("no longer runs"));
+        QCOMPARE(w.setEnabled(false), QString());
+        QCOMPARE(QJsonDocument::fromJson(read(settingsPath)).object(), QJsonObject({{"theme", "dark"}, {"model", "opus"}}));
+
+        // Backups: private, at most five, none for an unchanged file.
+        for (int k = 0; k < 4; ++k) {
+            QCOMPARE(w.setEnabled(true), QString());
+            QCOMPARE(w.setEnabled(false), QString());
+        }
+        const QStringList backups = QDir(state + "/weekly").entryList({"claude-settings.*.json"}, QDir::Files);
+        QVERIFY(backups.size() <= 5);
+        QVERIFY(!backups.isEmpty());
+        QCOMPARE(QFile(state + "/weekly/" + backups.first()).permissions() & (QFile::ReadGroup | QFile::ReadOther), QFile::Permissions());
+
+        // A recorder left over from before (state folder reset): replaced,
+        // not chained to itself; and the recorder won't start itself.
+        QCOMPARE(w.setEnabled(true), QString());
+        const QByteArray withOurs = read(settingsPath);
+        QFile::remove(state + "/weekly/statusline.json");
+        Weekly fresh(Weekly::Config{state, settingsPath, projects, binary});
+        QVERIFY(!fresh.enabled());
+        QVERIFY(fresh.problem().contains("still runs"));
+        QVERIFY(fresh.setEnabled(true).contains("left over"));
+        QVERIFY(fresh.chained().isEmpty());
+        QVERIFY(!read(state + "/weekly/statusline.json").contains("previous"));
+        qputenv("HERDR_MASTER_IN_STATUSLINE", "1");
+        QCOMPARE(Weekly::record("{\"rate_limits\":{\"seven_day\":{\"used_percentage\":5}}}", state, now), QByteArray());
+        qunsetenv("HERDR_MASTER_IN_STATUSLINE");
+        Q_UNUSED(withOurs);
+
+        // The installed app went away: said.
+        QFile::remove(binary);
+        fresh.refresh();
+        QTRY_VERIFY(fresh.problem().contains("isn't there any more"));
+        QTRY_VERIFY(!fresh.reading());
+
+        // A settings file the app created goes again when it's turned off.
+        write(binary, "#!/bin/sh\n");
+        QFile(binary).setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QVERIFY(fresh.setEnabled(false).isEmpty());
+        QFile::remove(settingsPath);
+        QCOMPARE(fresh.setEnabled(true), QString());
+        QVERIFY(QFile::exists(settingsPath));
+        QCOMPARE(fresh.setEnabled(false), QString());
+        QVERIFY(!QFile::exists(settingsPath));
+        // Out of range figures aren't recorded, and are said.
+        Weekly::record("{\"rate_limits\":{\"seven_day\":{\"used_percentage\":250}}}", state, now);
+        QVERIFY(read(state + "/weekly/recorder-error.txt").contains("doesn't understand"));
+        QTRY_VERIFY(!w.reading());
+    }
+
+    // v0.20.1: a provisional figure from the first window, the burst when
+    // the status line comes on counted once, the account figure at once.
+    void weeklyProvisional()
+    {
+        QTemporaryDir tmp;
+        const QString state = tmp.path() + "/state", projects = tmp.path() + "/projects",
+                      settingsPath = tmp.path() + "/settings.json", binary = tmp.path() + "/herdr-master";
+        QDir().mkpath(projects + "/-p");
+        auto write = [](const QString &path, const QByteArray &data) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(data);
+        };
+        write(binary, "#!/bin/sh\n");
+        QFile(binary).setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        write(settingsPath, "{}\n");
+        const qint64 now = QDateTime(QDate(2026, 12, 10), QTime(12, 0)).toSecsSinceEpoch();
+        // 1.0 an hour of this PC's use (Opus 5.5 input: 250k tokens = $1).
+        QByteArray main;
+        for (qint64 t = now - 2 * 86400 + 1800; t < now; t += 3600)
+            main += QJsonDocument(QJsonObject{{"type", "assistant"}, {"requestId", "r"},
+                                              {"timestamp", QDateTime::fromSecsSinceEpoch(t).toUTC().toString(Qt::ISODateWithMs)},
+                                              {"message", QJsonObject{{"id", QString("m%1").arg(t)}, {"model", "claude-opus-5-5"},
+                                                                      {"usage", QJsonObject{{"input_tokens", 250000}}}}}})
+                        .toJson(QJsonDocument::Compact) + "\n";
+        write(projects + "/-p/s.jsonl", main);
+        Weekly w(Weekly::Config{state, settingsPath, projects, binary});
+        w.setNow(now);
+        QCOMPARE(w.setEnabled(true), QString());
+        QTRY_VERIFY(!w.reading());
+        QCOMPARE(w.state(), QString("calibrating"));
+        auto reading = [](qint64 t, double pct, const char *session = "a") {
+            return QJsonDocument(QJsonObject{{"t", t}, {"pct", pct}, {"reset", 9000000000LL}, {"session", session}})
+                       .toJson(QJsonDocument::Compact) + "\n";
+        };
+        // Switched on: every session reports at once, stale figures among
+        // them (49, 58, 68): one reading, 68, not two "rises".
+        const qint64 on = now - 5 * 3600;
+        QByteArray r = reading(on, 49, "a") + reading(on, 58, "b") + reading(on + 1, 68, "c") + reading(on + 1, 58, "b");
+        write(state + "/weekly/readings.jsonl", r);
+        w.refresh();
+        QTRY_VERIFY(!w.reading());
+        QCOMPARE(w.state(), QString("calibrating"));
+        // The account's figure is in the tooltip from the first reading: the highest.
+        QVERIFY(w.details().contains("Account (every laptop): 68% of weekly"));
+        // One point in 2 hours: a provisional figure, said to be rough.
+        r += reading(on + 2 * 3600, 69, "c");
+        write(state + "/weekly/readings.jsonl", r);
+        w.refresh();
+        QTRY_VERIFY(!w.reading());
+        QCOMPARE(w.state(), QString("provisional"));
+        QVERIFY(w.details().contains("no 2-point rise"));
+        // 2 per point; 12 hours today → 6%.
+        QCOMPARE(w.todayPercent(), 6.0);
+        QCOMPARE(w.label(), QString("this PC today: ≈ 6.0% of weekly (provisional)"));
+        // Then 71: one window of 3 points in 4 hours (68 → 71), 1.33 per point → 9%.
+        r += reading(on + 4 * 3600, 71, "c");
+        write(state + "/weekly/readings.jsonl", r);
+        w.refresh();
+        QTRY_VERIFY(!w.reading());
+        QCOMPARE(w.state(), QString("provisional"));
+        QVERIFY(!w.details().contains("no 2-point rise"));
+        QCOMPARE(w.todayPercent(), 9.0);
+        // A first guess over 100% (this PC did little in the only window)
+        // isn't shown: still calibrating, and said why.
+        {
+            QTemporaryDir t2;
+            const QString st2 = t2.path() + "/state";
+            Weekly w2(Weekly::Config{st2, t2.path() + "/settings.json", projects, binary});
+            w2.setNow(now);
+            QCOMPARE(w2.setEnabled(true), QString());
+            // 40 points in 2 hours with 2.0 of use here: 0.05 per point → 240% today.
+            write(st2 + "/weekly/readings.jsonl", reading(on, 10) + reading(on + 2 * 3600, 50));
+            w2.refresh();
+            QTRY_VERIFY(!w2.reading());
+            QCOMPARE(w2.state(), QString("calibrating"));
+            QVERIFY(w2.details().contains("over 100%"));
+            // The account line: the latest window's highest, though an idle
+            // session's reset time differs by seconds.
+            write(st2 + "/weekly/readings.jsonl", reading(on, 10) + reading(on + 2 * 3600, 50)
+                      + QJsonDocument(QJsonObject{{"t", on + 2 * 3600 + 5}, {"pct", 12}, {"reset", 9000000003LL}}).toJson(QJsonDocument::Compact) + "\n");
+            w2.refresh();
+            QTRY_VERIFY(!w2.reading());
+            QVERIFY(w2.details().contains("Account (every laptop): 50% of weekly"));
+        }
+        // Pairs need 5 minutes: a stale 68 just before a fresh 70 isn't a window.
+        QCOMPARE(Weekly::calibrate({{now - 3600, 68, 7}, {now - 3600 + 120, 70, 7}}, [](qint64, qint64) { return 1.0; }, now).pairs, 0);
+        // The recorder keeps the session id.
+        Weekly::record(R"({"session_id":"abc","rate_limits":{"seven_day":{"used_percentage":72,"resets_at":9000000000}}})", state, now);
+        QFile f(state + "/weekly/readings.jsonl");
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QVERIFY(f.readAll().trimmed().split('\n').last().contains("\"session\":\"abc\""));
+    }
+
     void answerMessageFormat()
     {
         QCOMPARE(Protocol::answerMessage("gpu", "q-78-47", {"yes"}, "also accept Alice"),

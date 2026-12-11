@@ -172,7 +172,18 @@ The app reads what each agent's terminal shows with `herdr agent read` (read-onl
 
 ## Cost per agent
 
-Each card shows tokens and an estimated cost (`$1.20 today · $8.40 session`), and the header the total for today. They come from the usage fields of the agent's Claude transcript (the same chain as master's last reply below; subagents' transcripts count too), each message once, priced at Anthropic's API list prices per model (input, output, cache writes at 1.25× or 2× input, cache reads). It's an estimate: a Claude subscription bills differently. Models without a known price are left out and named in the chip's tooltip (`+?`). Read again every minute, only what was appended, off the UI thread.
+Each card shows tokens and an estimated cost (`$1.20 today · $8.40 session`). They come from the usage fields of the agent's Claude transcript (the same chain as master's last reply below; subagents' transcripts count too), each message once, priced at Anthropic's API list prices per model (input, output, cache writes at 1.25× or 2× input, cache reads). It's an estimate: a Claude subscription bills differently. Models without a known price are left out and named in the chip's tooltip (`+?`). Read again every minute, only what was appended, off the UI thread.
+
+## This PC's share of the weekly limit
+
+The header shows how much of the subscription's **weekly** limit this laptop used today, since local midnight, for example `this PC today: ≈ 7% of weekly`. Other laptops on the same account aren't counted. Click it, or press Ctrl+U, to turn it on. It is **off by default**.
+
+- **On** puts the app in as Claude Code's status line, in `~/.claude/settings.json`. A copy of the file is kept first, and nothing else in it changes. A status line you already had keeps showing: it runs right after. Claude Code passes the account's weekly figure to a status line on every redraw. The app's line writes the figure to `~/.local/state/herdr-master/weekly/` and does nothing else.
+- **How the estimate works.** The account figure includes every laptop, so the app calibrates. It takes two readings at least 2 points apart and compares the rise with this PC's own use in between: every Claude transcript on the PC, weighted by model at API list prices. Other laptops only make a rise bigger, so the app takes a high percentile of those ratios. If anything, the figure leans high.
+- **Until it's calibrated.** With no rise of the account figure seen yet, it says `calibrating…`. After the first rise it shows `≈ N% of weekly (provisional)`, from the window where this PC explained the most of a rise; with only 1-point rises (the figure moves in whole points), it can be off by half or double. A first guess over 100% isn't shown. After 5 windows within 4 weeks, `(provisional)` goes and a high percentile of them is used. The tooltip starts with the account's own figure (every laptop) and says how many windows it used.
+- **Off** puts the settings file back as it was. If the status line is no longer the app's (you put your own in), it turns off and leaves the file alone, saying so. Backups are kept in the same folder, readable by you only, the last five.
+
+Nothing leaves the PC, and the app asks no server for usage. PROTOCOL.md section 26 has the details.
 
 ## While you were away
 
@@ -217,6 +228,21 @@ When the scout agent files opportunities with master's `scout.py` (events, compe
 ## Links
 
 **Links** in the header (Ctrl+I) shows what runs on this laptop (from the listening ports; system ports and Claude Code's helpers left out), whether each can be reached over Tailscale and at which address (the one to open from the phone), what `tailscale serve` publishes, this machine and its tailnet peers with their online state, and your saved links (staging sites, dashboards) in `~/.local/state/herdr-master/links.json`, which master and the agents can add to as well. Every entry has a live dot, checked every minute while the view (or the phone's Links tab) is open: a TCP connect or a GET with a short timeout. It only reads: it never runs `tailscale serve`, `funnel` or `up`, opens a port or starts or stops anything.
+
+## The menu
+
+The header keeps only what to read: how many cards need you, the open questions, this PC's share of the weekly limit, and whether everything was delivered. Every view and action is in the menu at the right (☰, or F10): Decisions, Stories, Team, Tech, Scout, Links, New agent, Phone access, desktop notifications, the weekly switch, Look for updates, Update, and the keyboard shortcuts. Rows carry the same badges the buttons had. The ☰ shows the Decisions count, and a dot when something else wants a look: an update, Scout alerts, request files that can't be read, or the phone switched on but not reachable. Arrows move through the menu, Enter picks, Esc or a click outside closes it. The shortcuts (Ctrl+D, Ctrl+S, …) work without opening it.
+
+## Updates from GitHub
+
+**Look for updates** asks GitHub for the latest release of github.com/Zedster07/herdr-master, without an account. The request carries only the app's name and version; nothing about you or this PC. It answers one of three things:
+- "Up to date". When this build is newer than the release, as a build of your own can be, it says so and never offers to go back.
+- "Update available: X.Y.Z", with the release's notes.
+- Why it couldn't tell: offline, GitHub's limit for checks without an account (60 an hour), or no release yet.
+
+The app also checks quietly once a day. When there is an update, a dot shows on ☰ and on the menu row; nothing pops up. A daily check that fails keeps what the last one found.
+
+**Update** downloads the release's `install.sh`, package and checksum into `~/.cache/herdr-master/update-<version>-<time>/`. It takes files only from the project's release downloads. It checks the package against its checksum, then opens a terminal (`xdg-terminal-exec`) running the release's own installer, which checks the package again and asks for your password itself. The app never runs sudo. When the installer finishes, and `/usr/bin/herdr-master` really is the new version, the app offers **Restart now**: it checks the new build starts, then replaces the window. Drafts and the outbox are kept. If this copy runs from somewhere else (a build of your own in `~/.local/bin`), the dialog says the package won't replace it. `HERDR_MASTER_RELEASES_API=` (empty) turns the checks off. `HERDR_MASTER_TERMINAL` names another terminal.
 
 ## Answering from the phone
 
@@ -273,6 +299,8 @@ Double-click a card's title (or the ✎ that appears on hover) to give it your o
 | Ctrl+O | Scout: opportunities to triage |
 | Ctrl+D | Decisions: everything waiting on you |
 | Ctrl+I | Links: running services, the tailnet, saved links |
+| Ctrl+U | This PC's share of the weekly limit: the switch and how it's worked out |
+| F10 | The menu: every view and action, Look for updates, Update |
 | Esc in Peek | Close the drawer |
 | ? | Show every shortcut |
 | Q / Ctrl+Q | Quit |
