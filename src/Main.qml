@@ -22,6 +22,47 @@ ApplicationWindow {
 
     property bool helpVisible: false
 
+    // Projects (PROTOCOL.md 30): "" is this app's own project, "all" the
+    // overview, else the board of that project.
+    property string project: ""
+    readonly property string ownProject: {
+        const own = backend.projects.list.find(p => p.master === backend.target)
+        return own ? own.id : ""
+    }
+    readonly property string shownProject: project === "" ? ownProject : project
+    readonly property bool onBoard: project !== "all"
+    function showProject(id) {
+        project = id === ownProject ? "" : id
+        // The board follows: its cards, and the master the message box talks to.
+        if (id !== "all") backend.showProject(id)
+        // The focus can't stay on a card that is now hidden.
+        restingFocus()
+    }
+    // Where the keyboard rests when nothing has it.
+    function restingFocus() {
+        if (onBoard) grid.forceActiveFocus()
+        else overview.forceActiveFocus()
+    }
+    // A project that went away (its file was removed) leaves the board.
+    Connections {
+        target: backend.projects
+        function onChanged() {
+            if (win.project !== "all" && win.project !== "" && !backend.projects.list.some(p => p.id === win.project)) win.showProject(win.ownProject)
+            else if (win.project === "all" && backend.projects.list.length === 0) win.showProject(win.ownProject)
+        }
+    }
+    Shortcut { sequence: "Ctrl+0"; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen && backend.projects.list.length > 0; onActivated: win.showProject("all") }
+    Instantiator {
+        model: Math.min(9, backend.projects.list.length)
+        delegate: Shortcut {
+            required property int index
+            sequence: "Ctrl+" + (index + 1)
+            context: Qt.ApplicationShortcut
+            enabled: !win.overlayOpen
+            onActivated: win.showProject(backend.projects.list[index].id)
+        }
+    }
+
     function typing() {
         const item = win.activeFocusItem
         return item && (item instanceof TextInput || item instanceof TextEdit)
@@ -50,8 +91,8 @@ ApplicationWindow {
         while (item && item.moveOpenTarget === undefined) item = item.parent
         return item
     }
-    readonly property bool overlayOpen: win.helpVisible || pendingPopup.opened || closeDialog.opened
-                                        || peekDrawer.opened || newAgentDialog.opened || freshDialog.opened || phoneDialog.opened
+    readonly property bool overlayOpen: win.helpVisible || pendingPopup.opened || closeDialog.opened || dismissDialog.opened
+                                        || peekDrawer.opened || newAgentDialog.opened || freshDialog.opened || phoneDialog.opened || hqDialog.opened
                                         || storiesDialog.opened || teamDialog.opened || techDialog.opened || scoutDialog.opened
                                         || decisionsDialog.opened || linksDialog.opened || usageDialog.opened
                                         || burgerMenu.opened || updatesDialog.opened
@@ -59,9 +100,13 @@ ApplicationWindow {
     // Shows an agent's card on the board (Team view): opens its row, scrolls
     // to it and rings it. False when the board has no card for the agent.
     function hasCard(agent) {
-        return [needsRow, runningRow, backgroundRow, idleRow].some(r => r.slotOf(agent) !== null)
+        return backend.hasCard(agent)
     }
     function revealCard(agent) {
+        if (!backend.hasCard(agent)) return false
+        // On the board of the project the agent belongs to.
+        const own = backend.projectOf(agent)
+        if (!win.onBoard || own !== win.shownProject) win.showProject(own)
         for (const r of [needsRow, runningRow, backgroundRow, idleRow]) {
             const slot = r.reveal(agent)
             if (!slot) continue
@@ -107,8 +152,8 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+U"; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen; onActivated: usageDialog.open() }
     // The header's menu (v0.21).
     Shortcut { sequences: ["F10", "Menu"]; context: Qt.ApplicationShortcut; enabled: !win.overlayOpen; onActivated: burgerMenu.open() }
-    Shortcut { sequence: "J"; context: Qt.ApplicationShortcut; enabled: !win.typing() && !win.overlayOpen; onActivated: focusOrder.moveOpen(win.currentBlock(), 1) }
-    Shortcut { sequence: "K"; context: Qt.ApplicationShortcut; enabled: !win.typing() && !win.overlayOpen; onActivated: focusOrder.moveOpen(win.currentBlock(), -1) }
+    Shortcut { sequence: "J"; context: Qt.ApplicationShortcut; enabled: !win.typing() && !win.overlayOpen && win.onBoard; onActivated: focusOrder.moveOpen(win.currentBlock(), 1) }
+    Shortcut { sequence: "K"; context: Qt.ApplicationShortcut; enabled: !win.typing() && !win.overlayOpen && win.onBoard; onActivated: focusOrder.moveOpen(win.currentBlock(), -1) }
     // From nowhere in particular (the grid), ↓/↑ start the walk too.
     onActiveChanged: backend.windowActive = active
     Component.onCompleted: backend.windowActive = active
@@ -120,6 +165,7 @@ ApplicationWindow {
             win.raise()
             win.requestActivate()
             // On the card it was about: its first open question.
+            win.showProject(backend.projectOf(agent))
             const block = focusOrder.ordered().find(b => b.agent === agent && !b.answered)
             if (block) block.takeFocus()
         }
@@ -131,6 +177,10 @@ ApplicationWindow {
     // Asks before closing an agent's session (PROTOCOL.md 6.2).
     function askFresh(agent, label) {
         freshDialog.ask(agent, label)
+    }
+
+    function askDismiss(agent, label) {
+        dismissDialog.ask(agent, label)
     }
 
     function askClose(agent, label, live) {
@@ -152,10 +202,12 @@ ApplicationWindow {
                 win.helpVisible = false
                 pendingPopup.close()
                 closeDialog.close()
+                dismissDialog.close()
                 peekDrawer.close()
                 newAgentDialog.close()
                 freshDialog.close()
                 phoneDialog.close()
+                hqDialog.close()
                 storiesDialog.close()
                 teamDialog.close()
                 techDialog.close()
@@ -170,7 +222,7 @@ ApplicationWindow {
             let item = win.activeFocusItem ? win.activeFocusItem.parent : null
             while (item && item.takeFocus === undefined) item = item.parent
             if (item) item.takeFocus()
-            else grid.forceActiveFocus()
+            else win.restingFocus()
         }
     }
 
@@ -187,7 +239,7 @@ ApplicationWindow {
         let item = win.activeFocusItem
         if (!item || item === grid) return true
         for (; item; item = item.parent)
-            if (item === grid.contentItem || item === input || item === sessionPanel || item === Overlay.overlay)
+            if (item === grid.contentItem || item === overview || item === input || item === sessionPanel || item === Overlay.overlay)
                 return false
         return true
     }
@@ -219,7 +271,7 @@ ApplicationWindow {
                 }
             }
             win.toast(from && !from.answered ? qsTr("This is the only open question")
-                      : backend.cards.openTotal > 0 ? qsTr("The open questions are in collapsed rows")
+                      : backend.projectOpen(win.shownProject) > 0 ? qsTr("The open questions are in collapsed rows")
                       : qsTr("No open questions"))
         }
         function move(from, step) {
@@ -268,10 +320,11 @@ ApplicationWindow {
                     Rectangle { width: 1; height: 22; color: Qt.alpha(theme.foreground, 0.1) }
                     StatusDot { status: backend.masterStatus === "offline" ? "unknown" : backend.masterStatus }
                     Text {
-                        text: qsTr("%1 · %2").arg(backend.target).arg(win.masterText(backend.masterStatus))
+                        text: qsTr("%1 · %2").arg(backend.shownTarget).arg(win.masterText(backend.masterStatus))
                         color: backend.masterStatus === "blocked" ? theme.red : theme.foreground
                         font.pixelSize: 13
                     }
+                    HqBadge {}
                     Rectangle {
                         visible: backend.testTarget
                         implicitWidth: testLabel.implicitWidth + 12
@@ -440,6 +493,10 @@ ApplicationWindow {
                     }
                 }
             }
+            ProjectBar {
+                Layout.fillWidth: true
+                visible: backend.projects.list.length > 0
+            }
             LockBanner { Layout.fillWidth: true }
             // While you were away (v0.9).
             AwayDigest {
@@ -486,7 +543,7 @@ ApplicationWindow {
                             && !(backend.setup.active && backend.setup.claude === "noherdr"))
                             lines.push(qsTr("%1. Status dots are off; messages wait in the outbox and are retried.").arg(backend.herdrError))
                         if (backend.pendingCount > 0 && backend.deliveryError !== "")
-                            lines.push(qsTr("Delivery to %1 failed: %2. Retrying every 10 s (Ctrl+R retries now).").arg(backend.target).arg(backend.deliveryError))
+                            lines.push(qsTr("Delivery to %1 failed: %2. Retrying every 10 s (Ctrl+R retries now).").arg(backend.deliveryTarget).arg(backend.deliveryError))
                         if (backend.cards.error !== "")
                             lines.push(qsTr("Card file problem: %1").arg(backend.cards.error))
                         return lines.join("\n")
@@ -501,7 +558,7 @@ ApplicationWindow {
                 readonly property string claudeState: backend.setup.claude
                 // Not once master runs (a --setup install whose master lives elsewhere).
                 visible: backend.setup.active && claudeState !== "ok" && claudeState !== "checking"
-                         && (claudeState === "files" || backend.masterStatus === "gone" || backend.masterStatus === "offline"
+                         && (claudeState === "files" || backend.ownMasterStatus === "gone" || backend.ownMasterStatus === "offline"
                              || backend.keeper.holdsMessages)
                 Layout.fillWidth: true
                 implicitHeight: setupRow.implicitHeight + 16
@@ -667,9 +724,18 @@ ApplicationWindow {
                 Layout.preferredWidth: implicitWidth
             }
 
+            ProjectsView {
+                id: overview
+                visible: !win.onBoard
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.margins: 14
+            }
+
             // The cards in three rows: running, background running, idle.
             Flickable {
                 id: grid
+                visible: win.onBoard
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.margins: 14
@@ -718,7 +784,7 @@ ApplicationWindow {
                     id: rows
                     width: grid.width
                     spacing: 18
-                    visible: backend.cards.count > 0
+                    visible: backend.needsCards.count + backend.runningCards.count + backend.backgroundCards.count + backend.idleCards.count > 0
                     CardRow {
                         id: needsRow
                         Layout.fillWidth: true
@@ -764,14 +830,14 @@ ApplicationWindow {
                 // Empty state.
                 ColumnLayout {
                     parent: grid
-                    visible: backend.cards.count === 0
+                    visible: backend.needsCards.count + backend.runningCards.count + backend.backgroundCards.count + backend.idleCards.count === 0
                     anchors.centerIn: parent
                     width: Math.min(parent.width - 40, 520)
                     spacing: 10
                     Text {
                         Layout.fillWidth: true
                         horizontalAlignment: Text.AlignHCenter
-                        text: backend.cards.folderExists ? qsTr("No cards yet") : qsTr("No cards folder yet")
+                        text: backend.projects.list.length > 0 && backend.cards.count > 0 ? qsTr("No cards for this project yet") : backend.cards.folderExists ? qsTr("No cards yet") : qsTr("No cards folder yet")
                         color: theme.brightForeground
                         font.pixelSize: 20
                         font.weight: Font.Medium
@@ -780,7 +846,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
-                        text: qsTr("Master writes one card per agent into %1. They appear here as soon as it does. You can still talk to master below.").arg(backend.cards.folder)
+                        text: qsTr("Master writes one card per agent into %1. They appear here as soon as it does. You can still talk to %2 below.").arg(backend.cards.folder).arg(backend.shownTarget)
                         color: theme.muted
                         font.pixelSize: 13
                     }
@@ -863,14 +929,14 @@ ApplicationWindow {
                                         if (input.text !== saved) input.text = saved
                                     }
                                 }
-                                Keys.onEscapePressed: grid.forceActiveFocus()
+                                Keys.onEscapePressed: win.restingFocus()
                                 Keys.onTabPressed: event => { focusOrder.move(null, 1); event.accepted = true }
                                 Keys.onBacktabPressed: event => { focusOrder.move(null, -1); event.accepted = true }
                                 Text {
                                     visible: input.text === "" && input.preeditText === ""
                                     width: parent.width
                                     elide: Text.ElideRight
-                                    text: qsTr("Message master: a question or a new task. Enter sends, Shift+Enter adds a line, Ctrl+V or drop adds images")
+                                    text: qsTr("Message %1: a question or a new task. Enter sends, Shift+Enter adds a line, Ctrl+V or drop adds images").arg(backend.shownTarget)
                                     color: theme.muted
                                     font: input.font
                                 }
@@ -897,7 +963,7 @@ ApplicationWindow {
     function sendGeneral() {
         if (backend.sendGeneral(input.text)) {
             input.text = ""
-            toastBox.show(qsTr("Queued for %1").arg(backend.target))
+            toastBox.show(qsTr("Queued for %1").arg(backend.shownTarget))
         }
     }
 
@@ -1062,10 +1128,12 @@ ApplicationWindow {
         }
     }
 
+    DismissDialog { id: dismissDialog }
     PeekDrawer { id: peekDrawer }
     NewAgentDialog { id: newAgentDialog }
     FreshSessionDialog { id: freshDialog }
     PhoneDialog { id: phoneDialog }
+    HqDialog { id: hqDialog }
     UsageDialog { id: usageDialog }
     UpdatesDialog { id: updatesDialog }
     StoriesDialog { id: storiesDialog }

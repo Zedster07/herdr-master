@@ -204,7 +204,10 @@ QString Links::linkifyMarkdown(const QString &markdown, QStringList *found) {
 
 QString Links::markdownHtml(const QString &markdown, const QString &linkColor) {
     QTextDocument doc;
-    doc.setMarkdown(markdown);
+    // Inline HTML is shown as text: an <img> in a card can't fetch anything
+    // (a read beacon), and the text after a tag isn't dropped.
+    doc.setMarkdown(markdown, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub
+                                                              | QTextDocument::MarkdownNoHTML));
     QTextCharFormat link;
     link.setForeground(QColor(linkColor));
     link.setFontUnderline(true);

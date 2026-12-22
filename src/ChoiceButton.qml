@@ -53,6 +53,9 @@ T.Button {
         }
     }
     FontMetrics { id: metrics; font: label.font }
+    // A property, so it follows the weight when the button becomes filled
+    // (a call to metrics.advanceWidth() doesn't run again, and the label wraps).
+    TextMetrics { id: oneLine; font: label.font; text: Fit.flat(control.text) }
     contentItem: Item {
         clip: true  // only if it can't fit at all
         implicitWidth: row.naturalWidth
@@ -61,7 +64,7 @@ T.Button {
             id: row
             // The width everything would take on one line.
             readonly property real naturalWidth: (control.hint !== "" ? hintText.implicitWidth + spacing : 0)
-                                                 + metrics.advanceWidth(Fit.flat(control.text))
+                                                 + oneLine.advanceWidth
                                                  + (control.mark !== "" ? markText.implicitWidth + spacing : 0)
             anchors.centerIn: parent
             spacing: 7
@@ -79,7 +82,7 @@ T.Button {
             }
             Text {
                 id: label
-                width: Math.min(metrics.advanceWidth(Fit.flat(control.text)) + 1, control.labelRoom)
+                width: Math.min(oneLine.advanceWidth + 1, control.labelRoom)
                 text: Fit.fitWords(control.text, metrics, control.labelRoom)
                 color: control.textColor
                 font.pixelSize: 13

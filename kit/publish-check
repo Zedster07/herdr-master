@@ -1,0 +1,112 @@
+#!/bin/bash
+# kit/publish's checks, on their own so they can be tested without a push.
+# Nothing here talks to the network.
+#
+#   kit/publish-check files <repo> <private.json> [<commit>]
+#       The commit's (HEAD's) files: their contents, their names, and binaries.
+#   kit/publish-check message <private.json>      (the message on stdin)
+#   kit/publish-check identity <repo> <commit> <private.json> <handle>
+#       The commit's author and committer are <handle> and its GitHub
+#       noreply address, and match no private word.
+#
+# Exit 0: clean. 1: found (listed on stderr). 2: the check couldn't run,
+# which stops a publish as surely as a find.
+#
+# Refused in file contents and in file names: the words in private.json,
+# home paths (/home/<name>; /home/you and the like are the docs' examples),
+# email addresses (example.com, github.com are fine), and the generic shapes
+# in kit/privacy-patterns. A binary file ships only if it is listed in
+# kit/binary-allowlist (committed), and a PNG only without metadata chunks
+# (kit/png-meta). LICENSE names the author on purpose.
+set -uo pipefail
+
+kit="$(cd "$(dirname "$0")" && pwd)"
+fail2() { echo "publish-check: $*" >&2; exit 2; }
+
+words_of() {  # private.json -> "a|b|c"; refuses an empty or broken list
+  python3 -c '
+import json, sys
+w = json.load(open(sys.argv[1])).get("words")
+if not isinstance(w, list) or not w or not all(isinstance(x, str) and x for x in w):
+    sys.exit(sys.argv[1] + ": \"words\" must be a non-empty list of strings")
+print("|".join(w))' "$1"
+}
+
+mode="${1:-}"
+case "$mode" in
+files)
+  [ $# -eq 3 ] || [ $# -eq 4 ] || fail2 "usage: kit/publish-check files <repo> <private.json> [<commit>]"
+  repo=$2 ref="${4:-HEAD}"
+  pattern="$("$kit/privacy-pattern" "$3")" || fail2 "the privacy pattern couldn't be built, so the check can't run"
+  cd "$repo" || fail2 "can't enter $repo"
+  found=""
+  # Contents. git grep: 0 found, 1 nothing found, anything else = didn't run.
+  rc=0; hits="$(git grep -n -I -i -P "$pattern" "$ref" -- . ':!LICENSE')" || rc=$?
+  [ "$rc" -le 1 ] || fail2 "the content scan failed to run (git grep exit $rc)"
+  found+="$hits"
+  # Names: git grep reads contents only.
+  # Unquoted: git would print a non-ASCII name as "\303\250" and hide a word in it.
+  names="$(git -c core.quotepath=false ls-tree -r -z --name-only "$ref" | tr '\0' '\n')" || fail2 "can't list $ref's files"
+  rc=0; hits="$(grep -i -P "$pattern" <<<"$names")" || rc=$?
+  [ "$rc" -le 1 ] || fail2 "the file name scan failed to run (grep exit $rc)"
+  [ -z "$hits" ] || found+="${found:+$'\n'}$(sed 's/^/file name: /' <<<"$hits")"
+  # Binaries: only the allowlisted ones, and PNGs without metadata.
+  allow=""
+  if git cat-file -e "$ref":kit/binary-allowlist 2>/dev/null; then
+    allow="$(git show "$ref":kit/binary-allowlist | grep -v -e '^#' -e '^$')"
+  fi
+  binaries="$(git -c core.quotepath=false diff --numstat 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$ref" | awk -F'\t' '$1 == "-" {print $3}')" \
+    || fail2 "can't list HEAD's binary files"
+  tmp="$(mktemp -d -t publish-check.XXXXXX)" || fail2 "mktemp failed"
+  trap 'rm -rf "$tmp"' EXIT
+  while IFS= read -r b; do
+    [ -n "$b" ] || continue
+    if ! grep -qxF -- "$b" <<<"$allow"; then
+      found+="${found:+$'\n'}binary not in kit/binary-allowlist: $b"
+      continue
+    fi
+    if [[ "${b,,}" == *.png ]]; then
+      mkdir -p "$tmp/$(dirname "$b")"
+      git show "$ref:$b" >"$tmp/$b" || fail2 "can't read $b"
+      meta="$("$kit/png-meta" "$tmp/$b" 2>&1)"; rc=$?
+      [ "$rc" -le 1 ] || fail2 "$meta"
+      [ "$rc" -eq 0 ] || found+="${found:+$'\n'}${meta//$tmp\//}"
+    fi
+  done <<<"$binaries"
+  if [ -n "$found" ]; then
+    echo "publish-check: personal details in committed files:" >&2
+    cut -c1-160 <<<"$found" >&2
+    exit 1
+  fi
+  exit 0
+  ;;
+message)
+  [ $# -eq 2 ] || fail2 "usage: kit/publish-check message <private.json> (the message on stdin)"
+  pattern="$("$kit/privacy-pattern" "$2")" || fail2 "the privacy pattern couldn't be built, so the check can't run"
+  rc=0; hits="$(grep -o -i -P "$pattern")" || rc=$?
+  [ "$rc" -le 1 ] || fail2 "the message check failed to run (grep exit $rc)"
+  [ -z "$hits" ] || { echo "publish-check: the commit message holds: $hits" >&2; exit 1; }
+  exit 0
+  ;;
+identity)
+  [ $# -eq 5 ] || fail2 "usage: kit/publish-check identity <repo> <commit> <private.json> <handle>"
+  repo=$2 commit=$3 handle=$5
+  words="$(words_of "$4")" || fail2 "can't read the private words, so the check can't run"
+  noreply="$handle@users.noreply.github.com"
+  lines="$(git -C "$repo" log -1 --format='%an|%ae%n%cn|%ce' "$commit")" || fail2 "can't read commit $commit"
+  [ -n "$lines" ] || fail2 "commit $commit has no identity to check"
+  while IFS='|' read -r name email; do
+    if [ "$name" != "$handle" ] || [ "$email" != "$noreply" ]; then
+      echo "publish-check: commit $commit is by \"$name\" <$email>, not $handle <$noreply>" >&2
+      exit 1
+    fi
+    rc=0; grep -q -i -P "$words" <<<"$name $email" || rc=$?
+    [ "$rc" -le 1 ] || fail2 "the identity check failed to run"
+    [ "$rc" -eq 1 ] || { echo "publish-check: commit $commit's identity matches a private word" >&2; exit 1; }
+  done <<<"$lines"
+  exit 0
+  ;;
+*)
+  fail2 "usage: kit/publish-check files <repo> <private.json> [<commit>] | message <private.json> | identity <repo> <commit> <private.json> <handle>"
+  ;;
+esac

@@ -46,6 +46,8 @@ public:
     // isn't running. Re-resolves when the pane changes, and re-reads when
     // master stops working.
     void setAgent(const QString &pane, const QString &status, bool herdrAvailable);
+    // Whose reply this is, as the messages call it (the project shown).
+    void setName(const QString &name);
     // Looks up the claude pid again (master restarted or was resumed).
     void resolve();
     void setDebounce(int ms) { m_debounce.setInterval(ms); }
@@ -63,6 +65,7 @@ signals:
     void sessionSeen(const QString &sessionId, const QString &cwd);
 
 private:
+    QString m_name = QStringLiteral("master");
     void setProblem(const QString &problem);
     void open(const QString &file);
     void readMore();

@@ -196,6 +196,12 @@ def closed_agents(live):
         if isinstance(e, dict) and isinstance(e.get("agent"), str) and e["agent"] and e.get("session_id"):
             if live is None or e["agent"] not in live:
                 out.add(e["agent"])
+    # Cards dismissed in the app (their agent wasn't running) are left out the same way.
+    entries = read_json(os.path.join(STATE, "dismissed.json"), [])
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and isinstance(e.get("agent"), str) and e["agent"]:
+            if live is None or e["agent"] not in live:
+                out.add(e["agent"])
     return out
 
 

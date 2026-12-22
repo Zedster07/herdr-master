@@ -376,7 +376,7 @@ QJsonObject Phone::phoneState(bool withReply, bool withPrompts) {
                       {"needsYou", cards->needsYouCount()},
                       {"pending", m_backend->pendingCount()},
                       {"herdr", m_backend->herdrAvailable()},
-                      {"master", m_backend->masterStatus()},
+                      {"master", m_backend->ownMasterStatus()},
                       {"target", m_backend->target()},
                       {"now", QDateTime::currentDateTime().toString(Qt::ISODate)}};
     // The team (v0.13): the org chart, without the role files' paths

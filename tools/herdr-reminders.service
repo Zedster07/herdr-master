@@ -1,4 +1,6 @@
 [Unit]
+# Installed with the script by bin/install-reminders; without it, nothing runs.
+ConditionPathExists=%h/herdr-master/team/reminders.py
 Description=Herdr Master: remind the user of decisions that stall the agents (PROTOCOL.md section 25)
 
 [Service]

@@ -132,6 +132,59 @@ Rectangle {
                     }
                 }
 
+                // Cards of agents that weren't running (section 29).
+                SectionTitle {
+                    visible: backend.dismissedCards.length > 0
+                    Layout.topMargin: 10
+                    text: qsTr("Dismissed cards")
+                    count: backend.dismissedCards.length
+                }
+                Repeater {
+                    model: backend.dismissedCards
+                    delegate: Rectangle {
+                        id: gone
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: goneRow.implicitHeight + 16
+                        radius: Math.min(6, theme.radius)
+                        color: Qt.alpha(theme.foreground, 0.05)
+                        border.width: 1
+                        border.color: Qt.alpha(theme.foreground, 0.10)
+                        RowLayout {
+                            id: goneRow
+                            x: 10
+                            y: 8
+                            width: parent.width - 20
+                            spacing: 6
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: backend.labelsRevision >= 0 ? backend.titleOf(gone.modelData.agent, gone.modelData.label || gone.modelData.agent) : ""
+                                    color: theme.brightForeground
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: text !== ""
+                                    text: gone.modelData.headline || gone.modelData.topic || ""
+                                    color: theme.muted
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
+                                }
+                            }
+                            ChoiceButton {
+                                text: qsTr("Show again")
+                                implicitHeight: 24
+                                onClicked: backend.restoreCard(gone.modelData.agent)
+                            }
+                        }
+                    }
+                }
+
                 SectionTitle {
                     Layout.topMargin: 10
                     text: qsTr("Closed sessions")

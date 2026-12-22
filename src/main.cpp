@@ -19,6 +19,7 @@
 #include <cstdio>
 
 #include "backend.h"
+#include "startup.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -47,7 +48,7 @@ int main(int argc, char *argv[]) {
     }
     QGuiApplication app(argc, argv);
     app.setApplicationName("herdr-master");
-    app.setApplicationVersion("0.22.0");
+    app.setApplicationVersion("0.26.0");
 
     // Matches the window to herdr-master.desktop, so the compositor (Wayland
     // app_id) and the launcher pick up the installed icon.
@@ -129,6 +130,11 @@ int main(int argc, char *argv[]) {
     } else {
         config.teamFile = Team::savedFile(settingsFile, &config.teamConfigured);
     }
+    // Projects (v0.23): ~/herdr-master/projects; HERDR_MASTER_PROJECTS
+    // overrides (empty: none).
+    config.projectsDir = qEnvironmentVariableIsSet("HERDR_MASTER_PROJECTS")
+                             ? qEnvironmentVariable("HERDR_MASTER_PROJECTS")
+                             : QDir::homePath() + "/herdr-master/projects";
     // Tech watch (v0.14): master's techwatch.py; HERDR_MASTER_TECHWATCH
     // overrides (empty: none). Without it and without requests, no Tech view.
     config.techwatchScript = qEnvironmentVariableIsSet("HERDR_MASTER_TECHWATCH")
@@ -197,6 +203,7 @@ int main(int argc, char *argv[]) {
         config.claudeSessions = config.claudeProjects = scratch.path();
         config.herdrSession = scratch.path() + "/none.json";
         config.openers.clear();  // never writes the user's openers.json
+        config.projectsDir.clear();
         config.releasesApi.clear();  // no update check
         config.claudeSettings.clear();
         config.tailscale = "/bin/false";
@@ -261,10 +268,29 @@ int main(int argc, char *argv[]) {
 
     // Two windows would both replay the outbox and send everything twice, so
     // a second launch brings the first one forward instead.
-    QDir().mkpath(config.stateDir);
+    // The state folder holds settings, the outbox and attachments: private.
+    QString stateWhy;
+    if (!Startup::prepareStateDir(config.stateDir, &stateWhy)) {
+        // Started from the launcher, stderr is seen by nobody: say it on screen.
+        fprintf(stderr, "herdr-master: %s\n", qPrintable(stateWhy));
+        QProcess::startDetached("notify-send", {"-a", "Herdr Master", "-u", "critical", "Herdr Master's state folder",
+                                                stateWhy + "\nYour answers and settings may be readable by other users."});
+    }
     QLockFile lock(config.stateDir + "/dashboard.lock");
     lock.setStaleLockTime(0);
-    if (!selfTest && !lock.tryLock(relaunched ? 30000 : 100)) {
+    QString lockWhy;
+    const Startup::Lock taken = selfTest ? Startup::Lock::Taken
+                                         : Startup::takeLock(lock, relaunched ? 30000 : 100, &lockWhy);
+    if (taken == Startup::Lock::Failed) {
+        // Not another window: say why, rather than focus one that isn't there.
+        const QString why = QString("Herdr Master can't start: %1.").arg(lockWhy);
+        fprintf(stderr, "%s\n", qPrintable(why));
+        QProcess::startDetached("notify-send", {"-a", "Herdr Master", "-u", "critical", "Herdr Master can't start", lockWhy});
+        if (relaunched)
+            relaunchFailed(why);
+        return 1;
+    }
+    if (taken == Startup::Lock::Running) {
         if (relaunched) {
             relaunchFailed(QString("The old window didn't close within 30 s (lock %1).").arg(lock.fileName()));
             return 1;

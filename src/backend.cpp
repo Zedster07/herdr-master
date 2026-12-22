@@ -43,6 +43,23 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
         updateAnswered();
         emit outboxChanged();
     });
+    // The HQ plugin only mirrors what the outbox has appended (it does
+    // nothing at all while it is off).
+    connect(&m_outbox, &Outbox::appended, &m_hq, &HqClient::mirror);
+    connect(&m_outbox, &Outbox::problem, this, [this](const QString &message) {
+        QTimer::singleShot(0, this, [this, message] { emit notice(message); });
+    });
+    // The card changed: a question master dropped is no longer answered.
+    auto cardsChanged = [this] {
+        if (updateAnswered()) {
+            ++m_revision;
+            emit outboxChanged();
+        }
+    };
+    connect(&m_cards, &QAbstractItemModel::modelReset, this, cardsChanged);
+    connect(&m_cards, &QAbstractItemModel::rowsInserted, this, cardsChanged);
+    connect(&m_cards, &QAbstractItemModel::dataChanged, this, cardsChanged);
+    connect(&m_hq, &HqClient::notice, this, &Backend::notice);
     connect(&m_sessions, &Sessions::changed, this, [this] {
         m_cards.setHidden(m_sessions.closedAgents());
         m_decisionsUpdate.start();  // closed agents leave the decisions
@@ -53,10 +70,26 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
         ++m_sessionsRevision;
         emit sessionsChanged();
     });
+    connect(&m_sessions, &Sessions::notice, this, &Backend::notice);
+    // Master heard its card was dismissed: it hears it is back, in order.
+    connect(&m_sessions, &Sessions::dismissedReturned, this, [this](const QString &agent) {
+        OutboxEntry entry;
+        entry.card = agent;
+        entry.message = Protocol::actionMessage(agent, "restored");
+        if (m_outbox.enqueue(entry).isEmpty())
+            emit notice(tr("%1 couldn't be told: %2").arg(m_config.target, m_outbox.appendError()));
+    });
     connect(&m_sessions, &Sessions::closed, this, [this](const QString &agent) {
         OutboxEntry entry;
         entry.card = agent;
         entry.message = Protocol::actionMessage(agent, "closed");
+        entry.hqEvent = "closed";
+        for (const auto &s : m_sessions.entries()) {  // newest first
+            if (s.agent == agent) {
+                entry.hqSession = s.sessionId;
+                break;
+            }
+        }
         m_outbox.enqueue(entry);
         m_herdr.refresh();
         emit notice(tr("Closed %1; resume it from the side panel").arg(agent));
@@ -127,7 +160,11 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
     connect(&m_keeper, &MasterKeeper::started, this, [this] { m_herdr.refresh(); });
     connect(&m_keeper, &MasterKeeper::notice, this, &Backend::notice);
     connect(&m_keeper, &MasterKeeper::conflictChanged, this, [this] { m_outbox.setHeld(m_keeper.holdsMessages()); });
-    connect(&m_reply, &MasterReply::sessionSeen, &m_keeper, &MasterKeeper::remember);
+    // Only the app's own master is kept for resuming, not the shown project's.
+    connect(&m_reply, &MasterReply::sessionSeen, this, [this](const QString &sid, const QString &cwd) {
+        if (shownTarget() == m_config.target)
+            m_keeper.remember(sid, cwd);
+    });
     connect(&m_keeper, &MasterKeeper::resumed, this, [this] {
         OutboxEntry entry;
         entry.message = Protocol::masterResumedMessage();
@@ -187,6 +224,24 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
     });
     // The team (v0.13): each card shows its agent's role.
     connect(&m_team, &Team::notice, this, &Backend::notice);
+    connect(&m_projects, &Projects::notice, this, &Backend::notice);
+    // A board per project: cards and messages follow the project shown.
+    m_outbox.setCardTarget([this](const QString &card) {
+        const QString project = projectOf(card);
+        if (project.isEmpty() || project == ownProject())
+            return QString();
+        return m_projects.masterOf(project);
+    });
+    connect(&m_projects, &Projects::changed, this, [this] {
+        if (m_shownProject.isEmpty() || !std::any_of(m_projects.list().cbegin(), m_projects.list().cend(),
+                [this](const QVariant &p) { return p.toMap().value("id").toString() == m_shownProject; }))
+            m_shownProject = ownProject();
+        applyProject();
+        emit shownProjectChanged();
+        emit herdrChanged();
+    });
+    m_shownProject = ownProject();
+    applyProject();
     connect(&m_team, &Team::rolesChanged, this, [this] { m_cards.setTeam(m_team.byAgent()); });
     m_cards.setTeam(m_team.byAgent());
     m_stories.setUndelivered([this](const QString &id) {
@@ -288,12 +343,8 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
         });
     m_opener.ensureConfig();
     connect(&m_herdr, &HerdrLink::changed, this, [this] {
-        QString replyPane;
-        const QHash<QString, QString> paneNames = m_herdr.paneNames();
-        for (auto it = paneNames.begin(); it != paneNames.end(); ++it)
-            if (it.value() == m_config.replyAgent && (replyPane.isEmpty() || it.key() < replyPane))
-                replyPane = it.key();  // the same one every time, if two share the name
-        m_reply.setAgent(replyPane, m_herdr.agents().value(m_config.replyAgent), m_herdr.available());
+        ++m_liveRevision;
+        updateReplyAgent();
         m_keeper.setTopology(m_herdr.available(), m_herdr.agents(), m_herdr.workspaces(), m_herdr.panes());
         if (m_herdr.available() && m_serverStarting) {
             m_serverStarting = false;
@@ -329,6 +380,9 @@ Backend::Backend(const BackendConfig &config, QObject *parent)
                 OutboxEntry entry;
                 entry.card = agent;
                 entry.message = Protocol::startMessage(agent, session, workspace);
+                entry.hqEvent = session.isEmpty() ? "started" : "resumed";
+                entry.hqSession = session;
+                entry.hqWorkspace = workspace;
                 m_outbox.enqueue(entry);
                 updateProvisional();
                 m_herdr.refresh();
@@ -382,9 +436,11 @@ void Backend::start() {
 }
 
 QString Backend::masterStatus() const {
-    if (!m_herdr.available())
-        return "offline";
-    return m_herdr.agents().value(m_config.target, "gone");
+    return statusOf(shownTarget());
+}
+
+QString Backend::ownMasterStatus() const {
+    return statusOf(m_config.target);
 }
 
 QVariantList Backend::pendingMessages() const {
@@ -397,24 +453,54 @@ QVariantList Backend::pendingMessages() const {
     return list;
 }
 
-void Backend::updateAnswered() {
+bool Backend::updateAnswered() {
+    // A question master has dropped from its card is over: if the id comes
+    // back it is a new question, and the old answer doesn't answer it.
+    const auto &entries = m_outbox.entries();
+    const QHash<QString, int> before = m_retired;
+    QHash<QString, QSet<QString>> openIds;
+    for (int i = 0; i < entries.size(); ++i) {
+        const QString &cardName = entries[i].card;
+        if (cardName.isEmpty())
+            continue;
+        if (!openIds.contains(cardName)) {
+            QSet<QString> ids;
+            const QVariantMap c = m_cards.card(cardName);
+            if (!c.isEmpty()) {
+                ids.insert(QString());  // marks "the card exists"
+                for (const auto &q : c.value("questions").toList())
+                    ids.insert(q.toMap().value("id").toString());
+            }
+            openIds.insert(cardName, ids);
+        }
+        const QSet<QString> &ids = openIds[cardName];
+        if (!ids.contains(QString()))
+            continue;  // no card to compare with: leave the answers alone
+        for (const auto &a : entries[i].answers)
+            if (!ids.contains(a.question))
+                m_retired[cardName + "/" + a.question] = entries.size();
+    }
     QSet<QString> keys;
-    for (const auto &e : m_outbox.entries())
-        for (const auto &a : e.answers)
-            keys.insert(e.card + "/" + a.question);
+    for (int i = 0; i < entries.size(); ++i)
+        for (const auto &a : entries[i].answers) {
+            const QString key = entries[i].card + "/" + a.question;
+            if (i >= m_retired.value(key, 0))
+                keys.insert(key);
+        }
     keys.subtract(m_reopened);
     m_cards.setAnswered(keys);
+    return m_retired != before;
 }
 
 QString Backend::questionState(const QString &card, const QString &question) const {
     if (m_reopened.contains(card + "/" + question))
         return {};
-    return m_outbox.questionState(card, question);
+    return m_outbox.questionState(card, question, m_retired.value(card + "/" + question, 0));
 }
 
 QString Backend::answerSummary(const QString &card, const QString &question) const {
     Protocol::Answer a;
-    if (!m_outbox.latestAnswer(card, question, &a))
+    if (!m_outbox.latestAnswer(card, question, &a, nullptr, m_retired.value(card + "/" + question, 0)))
         return {};
     QStringList parts;
     if (!a.answer.isEmpty())
@@ -428,7 +514,7 @@ QString Backend::answerSummary(const QString &card, const QString &question) con
 
 QVariantMap Backend::lastAnswer(const QString &card, const QString &question) const {
     Protocol::Answer a;
-    if (!m_outbox.latestAnswer(card, question, &a))
+    if (!m_outbox.latestAnswer(card, question, &a, nullptr, m_retired.value(card + "/" + question, 0)))
         return {};
     return {{"answer", a.answer}, {"text", a.text}, {"images", a.images}};
 }
@@ -454,6 +540,15 @@ Protocol::Answer Backend::draftedAnswer(const QString &card, const QVariantMap &
     }
     a.text = draft(key).trimmed();
     a.images = images(key);
+    // HQ plugin: the question's type travels with the answer, only while the
+    // plugin is on (off: the outbox line is exactly as before). "event" is
+    // the user's explicit "no type"; master never sees the type.
+    if (m_hq.wanted()) {
+        const QString picked = draft(key + "#type");
+        a.type = picked == "event" ? QString()
+                 : !picked.isEmpty() ? picked
+                                     : question.value("type").toString();
+    }
     return a;
 }
 
@@ -500,6 +595,7 @@ bool Backend::queueAnswers(const QString &card, const QList<Protocol::Answer> &a
         m_drafts.remove(key);
         m_drafts.remove(key + "#sel");
         m_drafts.remove(key + "#img");
+        m_drafts.remove(key + "#type");
     }
     ++m_draftRevision;
     m_draftSave.start();
@@ -576,7 +672,7 @@ bool Backend::answerOne(const QString &agent, const QString &question) {
             emit notice(tr("%1: the answer couldn't be queued: %2").arg(title, m_outbox.appendError()));
             return false;
         }
-        emit notice(tr("Answered %1: sent to %2").arg(title, m_config.target));
+        emit notice(tr("Answered %1: sent to %2").arg(title, targetFor(agent)));
         return true;
     }
     emit notice(tr("%1: that question is no longer on the card; nothing was sent.").arg(title.isEmpty() ? agent : title));
@@ -841,7 +937,7 @@ QString Backend::roleModel(const QString &agent) const {
 }
 
 QString Backend::freshSessionBlocker(const QString &agent) const {
-    if (agent.isEmpty() || agent == "master" || agent == m_config.target)
+    if (agent.isEmpty() || isMasterAgent(agent))
         return tr("%1 can't be restarted from a card.").arg(agent);
     if (!m_herdr.available())
         return tr("herdr can't be reached, so it isn't known what %1 is doing.").arg(agent);
@@ -885,11 +981,12 @@ bool Backend::requestFreshSession(const QString &agent, const QString &task, con
     entry.text = "fresh session for " + agent + ": " + what;
     entry.message = Protocol::freshSessionMessage(agent, model.isEmpty() ? roleModel(agent) : model,
                                                   !model.isEmpty(), what);
+    entry.target = targetFor(agent);
     if (m_outbox.enqueue(entry).isEmpty()) {
         emit notice(tr("The request couldn't be queued: %1").arg(m_outbox.appendError()));
         return false;
     }
-    emit notice(tr("Queued for %1: a fresh session for %2").arg(m_config.target, agent));
+    emit notice(tr("Queued for %1: a fresh session for %2").arg(targetFor(agent), agent));
     return true;
 }
 
@@ -913,11 +1010,12 @@ bool Backend::requestNewAgent(const QString &job, const QString &folder, const Q
     if (!model.isEmpty())
         entry.text += " [model: " + model + ", picked by the user]";
     entry.message = Protocol::generalMessage(entry.text);
+    entry.target = shownTarget();
     if (m_outbox.enqueue(entry).isEmpty()) {
         emit notice(tr("The request couldn't be queued: %1").arg(m_outbox.appendError()));
         return false;
     }
-    emit notice(tr("Queued for %1: a new agent in %2").arg(m_config.target, where));
+    emit notice(tr("Queued for %1: a new agent in %2").arg(shownTarget(), where));
     return true;
 }
 
@@ -934,12 +1032,13 @@ bool Backend::startStory(const QString &id) {
     OutboxEntry entry;
     entry.text = "start story " + id;
     entry.message = Protocol::startStoryMessage(id);
+    entry.target = shownTarget();
     if (m_outbox.enqueue(entry).isEmpty()) {
         emit notice(tr("The request couldn't be queued: %1").arg(m_outbox.appendError()));
         return false;
     }
     m_stories.markStarting(id);
-    emit notice(tr("Asked %1 to start an agent for %2").arg(m_config.target, id));
+    emit notice(tr("Asked %1 to start an agent for %2").arg(shownTarget(), id));
     return true;
 }
 
@@ -1171,12 +1270,44 @@ void Backend::loadSettings() {
     }
     m_notifyOn = o["notifications"].toBool(true);
     m_phone.load(o["phone"].toObject());
+    // HQ plugin: a missing object is off, and off touches nothing.
+    if (o["hq"].isObject()) {
+        const QJsonObject hq = o["hq"].toObject();
+        m_hqConfigured = true;
+        m_hqEnabled = hq["enabled"].toBool(false);
+        if (hq.contains("url"))
+            m_hqUrl = hq["url"].toString();
+        if (m_hqEnabled) {
+            m_hq.configure(true, m_hqUrl);
+            // Said once the window is listening.
+            if (!m_hq.enabled() && !m_hq.lastError().isEmpty())
+                QTimer::singleShot(0, this, [this] { emit notice(m_hq.lastError()); });
+        }
+    }
+}
+
+void Backend::setHq(bool on, const QString &url) {
+    const QString clean = url.trimmed().isEmpty() ? QStringLiteral("http://127.0.0.1:7171") : url.trimmed();
+    m_hqConfigured = true;
+    m_hqEnabled = on;
+    m_hqUrl = clean;
+    m_hq.configure(on, clean);  // re-reads the token; says why if it can't
+    emit settingsChanged();
+    saveSettings();
+}
+
+QJsonObject Backend::settingsObject() const {
+    QJsonObject o{{"notifications", m_notifyOn}, {"phone", m_phone.toJson()}};
+    // Only the url and the switch: the token is never in settings.json.
+    if (m_hqConfigured)
+        o["hq"] = QJsonObject{{"enabled", m_hqEnabled}, {"url", m_hqUrl}};
+    return o;
 }
 
 bool Backend::saveSettings() {
     QSaveFile out(m_config.stateDir + "/settings.json");
     if (!out.open(QIODevice::WriteOnly)
-        || out.write(QJsonDocument(QJsonObject{{"notifications", m_notifyOn}, {"phone", m_phone.toJson()}}).toJson()) < 0
+        || out.write(QJsonDocument(settingsObject()).toJson()) < 0
         || !out.commit()) {
         emit notice(tr("The setting couldn't be saved in %1 (%2): it's back to before after a restart.")
                         .arg(m_config.stateDir + "/settings.json", out.errorString()));
@@ -1203,6 +1334,7 @@ bool Backend::sendGeneral(const QString &text) {
     if (entry.text.isEmpty() && entry.images.isEmpty())
         return false;
     entry.message = Protocol::generalMessage(entry.text, entry.images);
+    entry.target = shownTarget();  // the master of the board shown
     if (m_outbox.enqueue(entry).isEmpty())
         return false;
     m_drafts.remove("general");
@@ -1214,7 +1346,7 @@ bool Backend::sendGeneral(const QString &text) {
 }
 
 bool Backend::sendTask(const QString &card, const QString &text) {
-    if (card == "master" || card == m_config.target) {
+    if (isMasterAgent(card)) {
         emit notice(tr("A task for %1 goes in the message box, not a card.").arg(card));
         return false;
     }
@@ -1410,24 +1542,64 @@ void Backend::setDraft(const QString &key, const QString &value) {
 }
 
 void Backend::loadDrafts() {
-    QFile file(m_config.stateDir + "/dashboard-drafts.json");
-    if (file.open(QIODevice::ReadOnly))
-        m_drafts = QJsonDocument::fromJson(file.readAll()).object().toVariantMap();
+    const QString path = m_config.stateDir + "/dashboard-drafts.json";
+    QFile file(path);
+    if (!file.exists())
+        return;
+    if (!file.open(QIODevice::ReadOnly)) {
+        // There but unreadable: keep it as it is, and don't save over it.
+        m_draftsBad = true;
+        const QString why = file.errorString();
+        QTimer::singleShot(0, this, [this, path, why] {
+            emit notice(tr("Your saved drafts in %1 couldn't be read (%2): they start empty, and new drafts aren't "
+                           "saved until it's fixed or removed.").arg(path, why));
+        });
+        return;
+    }
+    const QByteArray bytes = file.readAll();
+    QJsonParseError parse;
+    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parse);
+    if (doc.isObject() || bytes.trimmed().isEmpty()) {
+        m_drafts = doc.object().toVariantMap();
+        return;
+    }
+    // Unreadable: keep a copy before the next keystroke writes over it. If
+    // the copy can't be made, the file itself is kept: drafts aren't saved.
+    QFile::remove(path + ".bad");
+    const bool copied = QFile::copy(path, path + ".bad");
+    m_draftsBad = !copied;
+    const QString why = parse.error != QJsonParseError::NoError ? parse.errorString() : tr("not a JSON object");
+    QTimer::singleShot(0, this, [this, path, why, copied] {
+        emit notice(copied ? tr("Your saved drafts in %1 couldn't be read (%2): they start empty, and a copy is in "
+                                "dashboard-drafts.json.bad.").arg(path, why)
+                           : tr("Your saved drafts in %1 couldn't be read (%2) or copied: they start empty, and new "
+                                "drafts aren't saved until it's fixed or removed.").arg(path, why));
+    });
 }
 
 void Backend::saveDrafts() {
     m_draftSave.stop();
+    if (m_draftsBad)
+        return;  // the file on disk couldn't be read: it stays as it is (said at start)
     QDir().mkpath(m_config.stateDir);
     QSaveFile file(m_config.stateDir + "/dashboard-drafts.json");
-    if (!file.open(QIODevice::WriteOnly))
+    if (!file.open(QIODevice::WriteOnly)
+        || file.write(QJsonDocument(QJsonObject::fromVariantMap(m_drafts)).toJson()) < 0
+        || !file.commit()) {
+        // Said once per problem, not on every keystroke.
+        const QString error = file.errorString();
+        if (error != m_draftSaveError)
+            emit notice(tr("Your drafts couldn't be saved in %1 (%2): what you type is kept only until the app closes.")
+                            .arg(m_config.stateDir + "/dashboard-drafts.json", error));
+        m_draftSaveError = error;
         return;
-    file.write(QJsonDocument(QJsonObject::fromVariantMap(m_drafts)).toJson());
-    file.commit();
+    }
+    m_draftSaveError.clear();
 }
 
 bool Backend::closeAgent(const QString &agent, bool stopBackground) {
     // Master's card (its questions) never closes master.
-    if (agent == "master" || agent == m_config.target) {
+    if (isMasterAgent(agent)) {
         emit notice(tr("%1 isn't closed from a card.").arg(agent));
         return false;
     }
@@ -1437,6 +1609,189 @@ bool Backend::closeAgent(const QString &agent, bool stopBackground) {
     }
     // The card's own words go into the registry, for the side panel.
     return m_sessions.close(agent, m_cards.card(agent), stopBackground);
+}
+
+// ---- projects (PROTOCOL.md 30) ---------------------------------------------
+
+// The project that runs in this app: its master is the app's target.
+QString Backend::ownProject() const {
+    for (const auto &p : m_projects.list())
+        if (p.toMap().value("master").toString() == m_config.target)
+            return p.toMap().value("id").toString();
+    return {};
+}
+
+QString Backend::projectOf(const QString &agent) const {
+    if (m_projects.list().isEmpty())
+        return {};
+    const QString own = ownProject();
+    const QString claimed = m_projects.claimedBy(agent, own);
+    return claimed.isEmpty() ? own : claimed;
+}
+
+bool Backend::isMasterAgent(const QString &agent) const {
+    return agent == "master" || agent == m_config.target || m_projects.isMaster(agent);
+}
+
+QString Backend::statusOf(const QString &agent) const {
+    return m_herdr.available() ? m_herdr.agents().value(agent, "gone") : QStringLiteral("offline");
+}
+
+QString Backend::targetFor(const QString &agent) const {
+    const QString project = projectOf(agent);
+    if (project.isEmpty() || project == ownProject())
+        return m_config.target;
+    const QString master = m_projects.masterOf(project);
+    return master.isEmpty() ? m_config.target : master;
+}
+
+// The master of the board shown: what the message box and the reply panel talk to.
+QString Backend::shownTarget() const {
+    if (m_shownProject.isEmpty() || m_shownProject == ownProject())
+        return m_config.target;
+    const QString master = m_projects.masterOf(m_shownProject);
+    return master.isEmpty() ? m_config.target : master;
+}
+
+void Backend::showProject(const QString &id) {
+    QString shown = id;
+    const bool known = std::any_of(m_projects.list().cbegin(), m_projects.list().cend(),
+                                   [&](const QVariant &p) { return p.toMap().value("id").toString() == id; });
+    if (!known)
+        shown = ownProject();
+    if (shown == m_shownProject)
+        return;
+    m_shownProject = shown;
+    applyProject();
+    emit shownProjectChanged();
+}
+
+// The boards show one project's agents; without projects, every card.
+void Backend::applyProject() {
+    std::function<bool(const QString &)> accept;
+    if (!m_projects.list().isEmpty())
+        accept = [this](const QString &agent) { return projectOf(agent) == m_shownProject; };
+    for (SectionModel *row : {&m_needs, &m_running, &m_backgroundRow, &m_idle})
+        row->setAccept(accept);
+    updateReplyAgent();
+}
+
+void Backend::updateReplyAgent() {
+    const QString name = shownTarget() == m_config.target ? m_config.replyAgent : shownTarget();
+    QString replyPane;
+    const QHash<QString, QString> paneNames = m_herdr.paneNames();
+    for (auto it = paneNames.begin(); it != paneNames.end(); ++it)
+        if (it.value() == name && (replyPane.isEmpty() || it.key() < replyPane))
+            replyPane = it.key();  // the same one every time, if two share the name
+    m_reply.setName(name);
+    m_reply.setAgent(replyPane, m_herdr.agents().value(name), m_herdr.available());
+}
+
+int Backend::projectOpen(const QString &id) const {
+    int n = 0;
+    for (int i = 0; i < m_cards.rowCount(); ++i) {
+        const QModelIndex row = m_cards.index(i);
+        if (projectOf(row.data(CardModel::AgentRole).toString()) == id)
+            n += row.data(CardModel::OpenCountRole).toInt();
+    }
+    return n;
+}
+
+QVariantMap Backend::agentCountsOf(const QString &id) const {
+    int working = 0, blocked = 0, idle = 0;
+    const QString master = id.isEmpty() ? m_config.target : m_projects.masterOf(id);
+    const QHash<QString, QString> live = m_herdr.agents();
+    for (auto it = live.begin(); it != live.end(); ++it) {
+        if (it.key() == master || (id == ownProject() && (it.key() == "master" || it.key() == m_config.target)))
+            continue;
+        if (projectOf(it.key()) != id)
+            continue;
+        if (it.value() == "working")
+            ++working;
+        else if (it.value() == "blocked")
+            ++blocked;
+        else
+            ++idle;
+    }
+    return {{"working", working}, {"blocked", blocked}, {"idle", idle}};
+}
+
+int Backend::openQuestions(const QString &agent) const {
+    int n = 0;
+    for (const auto &q : m_cards.card(agent).value("questions").toList())
+        n += questionState(agent, q.toMap().value("id").toString()).isEmpty() ? 1 : 0;
+    return n;
+}
+
+bool Backend::dismissCard(const QString &agent) {
+    if (isMasterAgent(agent)) {
+        emit notice(tr("%1 isn't closed from a card.").arg(agent));
+        return false;
+    }
+    // Master is only told when it is still waiting for answers.
+    const bool tell = openQuestions(agent) > 0;
+    const QVariantMap card = m_cards.card(agent);
+    QString why;
+    if (!m_sessions.dismiss(agent, card, tell, &why)) {
+        emit notice(tr("Not dismissed: %1").arg(why));
+        return false;
+    }
+    if (tell) {
+        OutboxEntry entry;
+        entry.card = agent;
+        entry.message = Protocol::actionMessage(agent, "dismissed");
+        entry.hqEvent = "dismissed";
+        if (m_outbox.enqueue(entry).isEmpty()) {
+            // Not left half done: master would go on waiting for answers.
+            bool told = false;
+            if (!m_sessions.restore(agent, &told, &why))
+                emit notice(tr("%1 is dismissed, but %2 wasn't told: %3").arg(agent, targetFor(agent), why));
+            else
+                emit notice(tr("Not dismissed: %1 couldn't be told: %2").arg(targetFor(agent), m_outbox.appendError()));
+            return false;
+        }
+    }
+    emit notice(tr("Dismissed %1; show it again from the side panel").arg(agent));
+    return true;
+}
+
+bool Backend::restoreCard(const QString &agent) {
+    bool told = false;
+    QString why;
+    DismissedCard before;
+    for (const auto &d : m_sessions.dismissed())
+        if (d.agent == agent)
+            before = d;
+    if (!m_sessions.restore(agent, &told, &why)) {
+        emit notice(tr("Not shown again: %1").arg(why));
+        return false;
+    }
+    if (told) {
+        OutboxEntry entry;
+        entry.card = agent;
+        entry.message = Protocol::actionMessage(agent, "restored");
+        entry.hqEvent = "restored";
+        if (m_outbox.enqueue(entry).isEmpty()) {
+            // Kept dismissed, so that master can still be told later.
+            const QVariantMap card{{"label", before.label}, {"topic", before.topic}, {"headline", before.headline}};
+            if (!m_sessions.dismiss(agent, card, true, &why))
+                emit notice(tr("%1 is back, but %2 wasn't told: %3").arg(agent, targetFor(agent), why));
+            else
+                emit notice(tr("Not shown again: %1 couldn't be told: %2").arg(targetFor(agent), m_outbox.appendError()));
+            return false;
+        }
+    }
+    return true;
+}
+
+QVariantList Backend::dismissedCards() const {
+    const QSet<QString> hidden = m_sessions.closedAgents();
+    QVariantList list;
+    for (const auto &d : m_sessions.dismissed())
+        if (hidden.contains(d.agent))
+            list << QVariantMap{{"agent", d.agent}, {"label", d.label}, {"topic", d.topic},
+                                {"headline", d.headline}, {"dismissedAt", d.dismissedAt}};
+    return list;
 }
 
 void Backend::dismissCloseError(const QString &agent) {
@@ -1628,16 +1983,20 @@ bool Backend::openHref(const QString &href) {
 }
 
 // Where the opener's per-click status files go: the runtime dir (tmpfs,
-// emptied at logout), else the temp dir.
+// emptied at logout), else the user's own cache folder. Never a guessable
+// folder in the shared /tmp, which another user could prepare with links.
 QString Backend::openStatusDir() {
-    QString base = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-    if (base.isEmpty())
-        base = QDir::tempPath();
-    return base + "/herdr-master/open-status";
+    const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!runtime.isEmpty() && QFileInfo(runtime).isDir())
+        return runtime + "/herdr-master/open-status";
+    QString cache = qEnvironmentVariable("XDG_CACHE_HOME");
+    if (cache.isEmpty())
+        cache = QDir::homePath() + "/.cache";
+    return cache + "/herdr-master/open-status";
 }
 
 bool Backend::renameCard(const QString &agent, const QString &title) {
-    if (agent == "master" || agent == m_config.target) {
+    if (isMasterAgent(agent)) {
         emit notice(tr("%1 isn't renamed from a card.").arg(agent));
         return false;
     }
@@ -1651,7 +2010,7 @@ bool Backend::renameCard(const QString &agent, const QString &title) {
 }
 
 bool Backend::resetTitle(const QString &agent) {
-    if (agent == "master" || agent == m_config.target)
+    if (isMasterAgent(agent))
         return false;  // never renamed from a card, so nothing to reset
     return applyTitle(agent, QString());
 }

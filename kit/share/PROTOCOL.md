@@ -25,9 +25,12 @@ State directory: `~/.local/state/herdr-master/` (below: `$S`).
   "state": "needs_you",                 // needs_you | working | waiting | done | info
   "questions": [
     {
-      "id": "q-78-47",                  // unique within the card; stable until answered
+      "id": "q-78-47",                  // unique within the card; stable until answered; may come back only after a card without it
       "text": "Raise the timeout to 30 s before the next run?",
       "kind": "single",                 // single | multi | text | confirm
+      "type": "decision",               // optional: policy | decision | approval | preference | one-off
+      "item": "TICKET-66",          // optional: the work item it is about
+      "about": ["infra"],        // optional: names in the HQ map (at most 10)
       "options": [
         {"id": "yes", "label": "Yes, raise it", "recommended": true},
         {"id": "no",  "label": "Leave it at 10 s"}
@@ -49,6 +52,7 @@ Rules:
 - `kind: single` = radio/buttons, one pick. `multi` = checkboxes + Send. `text` = text box only. `confirm` = one primary button (`options[0]`), plus optional Cancel.
 - An action with `id: "open"` is local: run `herdr agent focus <agent>` (or `herdr workspace focus` for its workspace). Any other action sends its `message` to master (section 2).
 - Questions disappear when master rewrites the card without them. Until then the dashboard marks an answered question "sent, waiting for master" so the user never answers twice by accident.
+- `type`, `item`, `about` (v0.2x) are optional and read by the HQ cards feed; the dashboard shows `type` and lets the user change it before answering (HQ plugin spec). An answer carries the type it was given with (`"type"` in each outbox answer item). Old cards and readers ignore them.
 
 ## 2. Replies: dashboard → master
 
@@ -529,3 +533,46 @@ The header no longer shows "≈ $X today" (API list prices mean nothing on a sub
 - **New agent** (section 14): when the user picks a model, the message ends in ` [model: <m>, picked by the user]`. Without it, master uses the role's model.
 - **Fresh session.** The card's New task button sends `[dashboard] card=<name> action=fresh_session model=<m> picked=role|user task="..."`. The app refuses while the agent is working or blocked, holds a live lock in locks.json (`owner` = its name) or has background tasks. Master then: (1) has the agent write its handoff to the story or card, (2) checks again: idle, no lock, no background job, no unrecorded or unpushed work, else stops and tells the user why, (3) `/exit`, then `herdr agent start <name> --kind claude --pane <p> -- --model <m>` without `--resume`, (4) sends a self-contained brief. `picked=role`: opus instead of `<m>` if the task is risky.
 - **Start fresh** on a closed session: the app starts it with `--model` and no `--resume`; its closed.json entry stays, and master is told `card=<name> action=started_fresh` (the agent remembers nothing).
+
+## 29. v0.23.0: dismissing the card of an agent that isn't running (2026-12-14, requested by the user)
+
+A card whose agent herdr doesn't run (greyed, "gone") can't be closed: there's no pane to take a session id from. Its ✕ **dismisses** it instead, after a confirm.
+
+- `$S/dismissed.json` (owned by the dashboard, written atomically): `[{agent, label, topic, headline, dismissed_at, told}]`, newest first. The card file is not touched. An unreadable file is never overwritten.
+- A dismissed card is left out wherever a closed one is (cards, decisions, phone, reminders). Refused while herdr can't be reached or the agent is running.
+- The entry goes for good once the agent is seen running again; its card is then back.
+- The side panel lists dismissed cards with **Show again**.
+- Master is told only when the card had unanswered questions: `[dashboard] card=<agent> action=dismissed` (the user won't answer them: drop them from the card, don't ask again unless it matters when the agent runs again). Showing such a card again sends `action=restored`.
+
+## 30. v0.23.0: projects (2026-12-14, requested by the user)
+
+One folder per project in `~/herdr-master/projects/` (`HERDR_MASTER_PROJECTS`; empty: none), each with a `project.json`: `{"name", "emoji", "order", "master", "note", "workflow", "plane": {"key", "url"}, "forgejo": {"org", "url"}, "docmost": {"space", "url"}}`. Only `name` is required; the folder's name is the id; no secrets. The app only reads them, and only opens http(s) links.
+
+With at least one, a bar under the header has **All projects** (Ctrl+0) and one button per project (Ctrl+1..9) with its open questions. The project whose `master` is the app's target shows the board; "All projects" and the other projects show a card (master, agents, questions, links). Without any, the window is as before. Per-project state, masters and creating a project come later.
+
+## 31. v0.24.0: a board and a master per project (2026-12-15, requested by the user)
+
+Builds on section 30. Each project now has its own board and its own master.
+
+- **Whose agents.** A project's agents are its `master`, the names in `"agents": [...]` in its `project.json`, and the file names in its `team/` folder (`team/forge.md` is `forge`). An agent no project claims stays with the project whose master is the app's target (the first project today), so a team that has no `project.json` is unchanged. Project masters are named in `project.json`, not `master.json`: their card is `cards/<master>.json`, an ordinary card.
+- **The board.** The bar's buttons and Ctrl+1..9 show that project's cards only; the header, the message box and the reply panel talk to its master. "All projects" shows one card per project. The header's "need you" and the badge still count every project.
+- **Where messages go.** Every outbox line carries `"target"`: the master of the project the card belongs to (answers, actions, tasks), or of the board shown (free text). A line without one (an older file) goes to the app's target. Delivery to one master that isn't running doesn't hold back the others; each target keeps its own order.
+- **Links.** `"gitlab": {"group", "url"}` shows as "GitLab: group"; `"forgejo"` is still read.
+
+## 32. v0.25.0: the HQ plugin (2026-12-16)
+
+An optional plugin that mirrors the app's answers and card events to a company-HQ service on this PC. **Off by default**: with no `"hq"` object in `settings.json` the app makes no network call, starts no timer and shows nothing about it.
+
+- **Settings.** The menu entry shows only once `settings.json` has an `"hq"` object (add `"hq": {"enabled": false}` by hand to see it). `"hq": {"enabled": false, "url": "http://127.0.0.1:7171"}`. The URL must be loopback. The token is read from its own file, `~/.config/herdr-master/hq-token` (one line, `Authorization: Bearer <token>`, mode 600 or 400, owned by you, not a symlink), kept in memory only and sent only as the `Authorization` header.
+- **The outbox stays the record.** A line is appended and delivered to master as before; only afterwards is it mirrored to HQ, asynchronously. HQ being down never blocks or changes delivery; the header badge says "HQ ○ offline".
+- **Question type.** With the plugin on, a picker on each open question marks it event, policy, decision, approval, preference or one-off. The type is written as an optional `"type"` in the answer items of the outbox line; master's message never carries it. HQ keeps typed answers as proposed; the app never rules anything.
+- **Events.** closed, started, resumed, dismissed and restored are mirrored too (in memory only, not written to the outbox).
+
+## 33. v0.26.0: review fixes (2026-12-22)
+
+- **Question ids.** An id is "answered" only by answers given after the question appeared. Once master writes the card without a question, its id may come back as a new question, which starts unanswered.
+- **Card files.** `cards/<agent>.json` holds that agent's card only: a card whose `agent` is another name is refused, with the error shown. A deleted card file no longer comes back from the app's last good copy.
+- **Outbox.** A line cut short (disk full) no longer swallows the next answer: the next line starts on a new line, and unreadable lines are reported once per start.
+- **State files.** A `closed.json` that can't be read is kept as it is (a copy goes to `closed.json.bad`) and closing waits until it is fixed. Unreadable drafts are kept in `dashboard-drafts.json.bad`, and a failed save is said. A `setup.json` that can't be read isn't written over.
+- **HQ plugin.** The token file is `~/.config/herdr-master/hq-token`, and the menu entry shows only when `settings.json` has an `"hq"` object.
+- **Folders.** The state folder is private (0700). Without `XDG_RUNTIME_DIR`, status files go to `~/.cache/herdr-master`, never `/tmp`.

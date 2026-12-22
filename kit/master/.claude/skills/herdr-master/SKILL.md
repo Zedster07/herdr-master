@@ -63,6 +63,8 @@ They arrive as prompts starting with `[dashboard]`:
   (`resumed [session=… workspace=…]`) or started (`started workspace=…`) a session from the
   app, retitled a card (`renamed label="…"`: use that title from now on), or pressed one of
   the card's action buttons (its `id`, e.g. `status`: brief that agent). See PROTOCOL.md.
+- `card=X action=dismissed` — the user put away the card of X, which isn't running, and
+  won't answer its questions: drop them from the card. `action=restored`: it's shown again.
 - `general: …` — a free message. "task for X: …" means send that task to agent X, fleshed
   out into a clear brief (goal, constraints, what to report back). "new agent: <job> in
   <folder>" means start a new agent for that job in that folder (below).

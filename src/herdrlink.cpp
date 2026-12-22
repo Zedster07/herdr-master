@@ -54,6 +54,9 @@ HerdrLink::HerdrLink(const QString &socketPath, const QString &program, QObject 
             fail(tr("Could not run %1: %2").arg(m_program, m_process.errorString()));
     });
     connect(&m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        // Stopped by fail(): the error that stopped it is the one to show.
+        if (m_step == 0)
+            return;
         const QByteArray out = m_process.readAllStandardOutput();
         // The workspace list only adds labels: without it the rest still works.
         if ((status != QProcess::NormalExit || code != 0) && m_step != 3) {

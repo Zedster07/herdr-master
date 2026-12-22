@@ -23,7 +23,7 @@ MasterReply::MasterReply(const QString &program, const QString &sessionsDir, con
     m_recheck.setInterval(30000);
     connect(&m_recheck, &QTimer::timeout, this, &MasterReply::resolve);
     m_recheck.start();
-    m_problem = tr("Looking for master's conversation…");
+    m_problem = tr("Looking for %1's conversation…").arg(m_name);
 }
 
 QString MasterReply::time() const {
@@ -79,18 +79,39 @@ void MasterReply::setProblem(const QString &problem) {
     emit changed();
 }
 
+void MasterReply::setName(const QString &name) {
+    if (name == m_name)
+        return;
+    m_name = name;
+    // Another agent: its pane and reply are not the old ones.
+    if (!m_file.isEmpty())
+        m_watcher.removePath(m_file);
+    m_file.clear();
+    m_pane.clear();
+    m_pid = 0;
+    m_offset = 0;
+    m_partial.clear();
+    m_parser = Parser();
+    m_text.clear();
+    m_preview.clear();
+    m_linked.clear();
+    m_at = QDateTime();
+    m_links.clear();
+    emit changed();
+}
+
 void MasterReply::setAgent(const QString &pane, const QString &status, bool herdrAvailable) {
     const QString before = m_status;
     m_status = status;
     if (status != before)
         emit changed();
     if (!herdrAvailable && pane.isEmpty()) {
-        setProblem(tr("herdr can't be reached, so master's conversation can't be found."));
+        setProblem(tr("herdr can't be reached, so %1's conversation can't be found.").arg(m_name));
         return;
     }
     if (pane.isEmpty()) {
         m_pane.clear();
-        setProblem(tr("master isn't running in herdr."));
+        setProblem(tr("%1 isn't running in herdr.").arg(m_name));
         return;
     }
     if (pane != m_pane) {
@@ -115,11 +136,11 @@ void MasterReply::resolve() {
             return resolve();
         const qint64 pid = ok ? Sessions::claudePid(result) : 0;
         if (!ok) {
-            setProblem(tr("Can't ask herdr about master's pane: %1").arg(error));
+            setProblem(tr("Can't ask herdr about %1's pane: %2").arg(m_name, error));
             return;
         }
         if (pid == 0) {
-            setProblem(tr("No Claude process in master's pane %1.").arg(pane));
+            setProblem(tr("No Claude process in %1's pane %2.").arg(m_name, pane));
             return;
         }
         // Read every time: /clear or a resume can start a new transcript
@@ -188,7 +209,7 @@ void MasterReply::open(const QString &file) {
     }
     publish(m_parser);
     if (m_text.isEmpty())
-        m_problem = size > cap ? tr("No finished reply from master in the last 64 MB of %1.").arg(file)
+        m_problem = size > cap ? tr("No finished reply from %1 in the last 64 MB of %2.").arg(m_name, file)
                                : tr("Master hasn't finished a reply in this conversation yet.");
     emit changed();
 }

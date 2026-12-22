@@ -14,7 +14,15 @@ SectionModel::SectionModel(const QString &section, CardModel *cards, QObject *pa
 
 bool SectionModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const {
     const QModelIndex index = sourceModel()->index(sourceRow, 0, sourceParent);
+    if (m_accept && !m_accept(index.data(CardModel::AgentRole).toString()))
+        return false;
     return index.data(CardModel::SectionRole).toString() == m_section;
+}
+
+void SectionModel::setAccept(std::function<bool(const QString &agent)> accept) {
+    beginFilterChange();
+    m_accept = std::move(accept);
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
 }
 
 bool SectionModel::lessThan(const QModelIndex &left, const QModelIndex &right) const {

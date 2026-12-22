@@ -104,7 +104,7 @@ private:
     void setClaude(const QString &state, const QString &detail = {});
     void checkClaude();  // the second half of check(): login and trust
     void setMissing(const QStringList &packages);
-    QJsonObject readRecord() const;
+    QJsonObject readRecord(bool *bad = nullptr) const;
     bool writeRecord(const QJsonObject &record);
 
     Config m_config;

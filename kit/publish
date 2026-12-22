@@ -28,22 +28,25 @@ fail() { echo "publish: $*" >&2; exit 1; }
 [[ -z "$(git status --porcelain)" ]] || fail "commit or stash your changes first"
 [[ -f kit/private.json ]] || fail "kit/private.json is missing, so the privacy check can't run"
 
-# The word list must be real: an empty or misnamed one would let everything through.
-words="$(python3 -c '
-import json, sys
-w = json.load(open(sys.argv[1])).get("words")
-if not isinstance(w, list) or not w or not all(isinstance(x, str) and x for x in w):
-    sys.exit("kit/private.json: \"words\" must be a non-empty list of strings")
-print("|".join(w))' kit/private.json)" || fail "kit/private.json is unusable (above)"
-pattern="${words}|/home/(?!you\\b|x\\b|u\\b|me\\b|user\\b|someone\\b)[A-Za-z0-9_-]+|[A-Za-z0-9._%+-]+@(?!example\\.com|else\\.com|github\\.com)[A-Za-z0-9-]+\\.[A-Za-z]{2,}"
+# HEAD's files: contents, names and binaries (kit/publish-check, which the
+# tests run too). 1 = found, 2 = the check didn't run: both stop here.
+# HEAD is read once: what is checked is what is pushed, even if a commit
+# lands while the package builds.
+head="$(git rev-parse --verify HEAD)" || fail "can't read HEAD"
+kit/publish-check files "$repo" kit/private.json "$head" || fail "the privacy check didn't pass (above)"
+kit/publish-check message kit/private.json <<<"$message" \
+  || fail "the commit message holds a personal detail (or couldn't be checked): pass a message"
+echo "publish: privacy check passed (words, home paths, emails, kit/privacy-patterns, file names, binaries)"
 
-# git grep: 0 found, 1 nothing found, anything else = the scan didn't run.
-rc=0; found="$(git grep -n -I -i -P "$pattern" HEAD -- . ':!LICENSE')" || rc=$?
-(( rc <= 1 )) || fail "the privacy scan failed to run (git grep exit $rc)"
-[[ -z "$found" ]] || { echo "publish: personal details in committed files:" >&2; echo "$found" | cut -c1-160 >&2; exit 1; }
-rc=0; grep -q -i -P "$pattern" <<<"$message" || rc=$?
-(( rc == 1 )) || fail "the commit message holds a personal detail (or couldn't be checked): pass a message"
-echo "publish: privacy check passed ($(tr '|' '\n' <<<"$words" | wc -l) words, home paths, emails)"
+# Public commits carry the GitHub handle and its noreply address, never this
+# machine's git identity; each new commit is checked before it is pushed.
+gh_user="${gh_repo%%/*}"
+export GIT_AUTHOR_NAME="$gh_user" GIT_COMMITTER_NAME="$gh_user"
+export GIT_AUTHOR_EMAIL="$gh_user@users.noreply.github.com" GIT_COMMITTER_EMAIL="$gh_user@users.noreply.github.com"
+check_identity() {
+  kit/publish-check identity "$repo" "$1" kit/private.json "$gh_user" \
+    || fail "the public commit's identity didn't pass (above); nothing was pushed"
+}
 
 # kit/share/ is what a clone builds with: it must match the live protocol.
 share_tmp="$(mktemp -d -t herdr-master-share.XXXXXX)"
@@ -70,31 +73,35 @@ if (( release )); then
   fi
   out="$(mktemp -d -t herdr-master-release.XXXXXX)"
   kit/build-dist "$out"      # builds and privacy-checks the package
+  # build-dist built from a clone of HEAD: it must still be the one checked.
+  [[ "$(git rev-parse HEAD)" == "$head" ]] || fail "HEAD moved while the package was built: run kit/publish again"
 fi
 
-git remote get-url github >/dev/null 2>&1 || git remote add github "$url"
-tree="$(git rev-parse 'HEAD^{tree}')"
-rc=0; remote_head="$(git ls-remote --exit-code github refs/heads/main | cut -f1)" || rc=$?
+# Always the URL above, never a remote that may point somewhere else.
+tree="$(git rev-parse "$head^{tree}")"
+rc=0; remote_head="$(git ls-remote --exit-code "$url" refs/heads/main | cut -f1)" || rc=$?
 if (( rc == 2 )); then
   commit="$(git commit-tree "$tree" -m "$message")"     # the first public commit
+  check_identity "$commit"
 elif (( rc != 0 )); then
   fail "couldn't reach $url (git ls-remote exit $rc)"
 else
-  git fetch --quiet github main
+  git fetch --quiet "$url" main
   if [[ "$(git rev-parse "$remote_head^{tree}")" == "$tree" ]]; then
     echo "publish: GitHub already has exactly these files"
     commit=""
   else
     commit="$(git commit-tree "$tree" -p "$remote_head" -m "$message")"
+    check_identity "$commit"
   fi
 fi
 if [[ -n "$commit" ]]; then
-  git push github "$commit:refs/heads/main"
+  git push "$url" "$commit:refs/heads/main"
   echo "publish: pushed $(git rev-parse --short "$commit") to $url"
 fi
 
 if (( release )); then
-  target="$(git ls-remote github refs/heads/main | cut -f1)"
+  target="$(git ls-remote "$url" refs/heads/main | cut -f1)"
   shopt -s nullglob
   assets=("$out"/herdr-master-*.pkg.tar.zst "$out"/herdr-master-*.pkg.tar.zst.sha256 "$out/install.sh")
   (( ${#assets[@]} == 3 )) || fail "expected 3 release files in $out, found ${#assets[@]}"

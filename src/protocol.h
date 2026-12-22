@@ -49,6 +49,7 @@ struct Answer {
     QStringList answer;
     QString text;
     QStringList images;
+    QString type;  // HQ plugin: the question's type, only when the plugin is on; never sent to master
 };
 
 // One card's batch (section 5.1): an answer line per answered question, each

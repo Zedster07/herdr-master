@@ -19,7 +19,18 @@ set -u
 command -v "$1" >/dev/null || { echo "$1 is not installed" >&2; exit 127; }
 
 class="TUI.float"
-ready="${XDG_RUNTIME_DIR:-/tmp}/herdr-master-float.$$"
+# The runtime dir, else the user's own cache: never a guessable name in /tmp.
+# The runtime dir is the user's own already; the cache folder is made private.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  ready_dir=$XDG_RUNTIME_DIR
+else
+  ready_dir="${XDG_CACHE_HOME:-$HOME/.cache}/herdr-master"
+  if ! mkdir -p "$ready_dir" || ! chmod 700 "$ready_dir"; then
+    echo "herdr-master-float: can't prepare $ready_dir" >&2
+    exit 1
+  fi
+fi
+ready="$ready_dir/herdr-master-float.$$"
 rm -f "$ready"
 
 # Inside the terminal: wait (at most 2 s) until the window has its size, put

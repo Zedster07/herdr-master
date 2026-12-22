@@ -87,14 +87,14 @@ Rectangle {
                 font.pixelSize: 15
             }
             Text {
-                text: panel.reply.time !== "" ? qsTr("master · %1").arg(panel.reply.time) : qsTr("master's last reply")
+                text: panel.reply.time !== "" ? qsTr("%1 · %2").arg(backend.shownTarget).arg(panel.reply.time) : qsTr("%1's last reply").arg(backend.shownTarget)
                 color: theme.brightForeground
                 font.pixelSize: 13
                 font.weight: Font.Medium
             }
             Text {
                 visible: panel.working
-                text: qsTr("master is working…")
+                text: qsTr("%1 is working…").arg(backend.shownTarget)
                 color: theme.accent
                 font.pixelSize: 12
                 SequentialAnimation on opacity {
@@ -118,7 +118,7 @@ Rectangle {
                 text: copied.running ? qsTr("Copied") : qsTr("Copy")
                 implicitHeight: 26
                 ToolTip.visible: hovered
-                ToolTip.text: qsTr("Copy master's reply (Markdown)")
+                ToolTip.text: qsTr("Copy %1's reply (Markdown)").arg(backend.shownTarget)
                 onClicked: {
                     backend.copyText(panel.reply.text)
                     copied.restart()

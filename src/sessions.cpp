@@ -25,9 +25,26 @@ Sessions::Sessions(const QString &registryPath, const QString &program, const QS
 
 void Sessions::load() {
     m_entries.clear();
+    m_registryBad = false;
     QFile file(m_path);
     if (file.open(QIODevice::ReadOnly)) {
-        for (const auto &value : QJsonDocument::fromJson(file.readAll()).array()) {
+        const QByteArray bytes = file.readAll();
+        QJsonParseError parse;
+        const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parse);
+        if (!bytes.trimmed().isEmpty() && !doc.isArray()) {
+            // Not a list we can read: keep it as it is, with a copy, and
+            // don't write over it (closing an agent would lose every
+            // earlier session and its resume id).
+            m_registryBad = true;
+            QFile::remove(m_path + ".bad");
+            QFile::copy(m_path, m_path + ".bad");
+            const QString why = parse.error != QJsonParseError::NoError ? parse.errorString() : tr("not a list");
+            QTimer::singleShot(0, this, [this, why] {
+                emit notice(tr("%1 couldn't be read (%2), so closed sessions can't be listed and no agent is closed "
+                               "until it's fixed or removed (a copy is in closed.json.bad).").arg(m_path, why));
+            });
+        }
+        for (const auto &value : doc.array()) {
             const QJsonObject o = value.toObject();
             ClosedSession s;
             s.agent = o["agent"].toString();
@@ -42,10 +59,129 @@ void Sessions::load() {
                 m_entries << s;
         }
     }
+    QString why;
+    if (!readDismissed(&m_dismissed, &why))
+        emit notice(tr("Dismissed cards are showing again: %1").arg(why));
     emit changed();
 }
 
+QString Sessions::dismissedPath() const {
+    return QFileInfo(m_path).absolutePath() + "/dismissed.json";
+}
+
+bool Sessions::readDismissed(QList<DismissedCard> *out, QString *why) const {
+    out->clear();
+    QFile file(dismissedPath());
+    if (!file.exists())
+        return true;
+    if (!file.open(QIODevice::ReadOnly)) {
+        *why = tr("%1 can't be read: %2").arg(file.fileName(), file.errorString());
+        return false;
+    }
+    QJsonParseError error;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &error);
+    if (!doc.isArray()) {
+        *why = tr("%1 isn't a list of dismissed cards").arg(file.fileName());
+        return false;
+    }
+    for (const auto &value : doc.array()) {
+        const QJsonObject o = value.toObject();
+        DismissedCard d{o["agent"].toString(),    o["label"].toString(),        o["topic"].toString(),
+                        o["headline"].toString(), o["dismissed_at"].toString(), o["told"].toBool()};
+        if (!d.agent.isEmpty() && !m_returned.contains(d.agent))
+            *out << d;
+    }
+    return true;
+}
+
+bool Sessions::saveDismissed(const QList<DismissedCard> &entries, QString *why) {
+    QJsonArray array;
+    for (const auto &d : entries)
+        array.append(QJsonObject{{"agent", d.agent}, {"label", d.label}, {"topic", d.topic},
+                                 {"headline", d.headline}, {"dismissed_at", d.dismissedAt}, {"told", d.told}});
+    QDir().mkpath(QFileInfo(m_path).absolutePath());
+    QSaveFile file(dismissedPath());
+    if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(array).toJson()) < 0 || !file.commit()) {
+        *why = tr("%1 can't be written: %2").arg(dismissedPath(), file.errorString());
+        return false;
+    }
+    return true;
+}
+
+bool Sessions::dismiss(const QString &agent, const QVariantMap &card, bool told, QString *why) {
+    if (!m_liveKnown) {
+        *why = tr("herdr can't be reached, so %1 may still be running").arg(agent);
+        return false;
+    }
+    if (m_live.contains(agent)) {
+        *why = tr("%1 is running again").arg(agent);
+        return false;
+    }
+    // Read again: an unreadable file must not be replaced by this one entry.
+    QList<DismissedCard> entries;
+    if (!readDismissed(&entries, why))
+        return false;
+    entries.removeIf([&](const DismissedCard &d) { return d.agent == agent; });
+    entries.prepend({agent, card.value("label").toString(), card.value("topic").toString(),
+                     card.value("headline").toString(), now(), told});
+    if (!saveDismissed(entries, why))
+        return false;
+    m_returned.remove(agent);
+    m_dismissed = entries;
+    emit changed();
+    return true;
+}
+
+bool Sessions::restore(const QString &agent, bool *told, QString *why) {
+    QList<DismissedCard> entries;
+    if (!readDismissed(&entries, why))
+        return false;
+    *told = false;
+    for (const auto &d : std::as_const(entries))
+        if (d.agent == agent)
+            *told = d.told;
+    if (!entries.removeIf([&](const DismissedCard &d) { return d.agent == agent; })) {
+        *why = tr("%1 isn't dismissed any more").arg(agent);
+        return false;
+    }
+    if (!saveDismissed(entries, why))
+        return false;
+    m_dismissed = entries;
+    emit changed();
+    return true;
+}
+
+// Running again: its card is back for good, also after it stops later.
+void Sessions::dropLiveDismissed() {
+    if (!m_liveKnown)
+        return;
+    QStringList told;
+    m_dismissed.removeIf([&](const DismissedCard &d) {
+        if (!m_live.contains(d.agent))
+            return false;
+        m_returned.insert(d.agent);
+        if (d.told)
+            told << d.agent;
+        return true;
+    });
+    for (const QString &agent : std::as_const(told))
+        emit dismissedReturned(agent);
+    if (m_returned.isEmpty())
+        return;
+    QString why;
+    QList<DismissedCard> entries;  // without the returned ones
+    if (readDismissed(&entries, &why) && saveDismissed(entries, &why)) {
+        m_returned.clear();
+        m_returnedError.clear();
+    } else if (why != m_returnedError) {
+        m_returnedError = why;
+        emit notice(tr("A card that's back couldn't be taken off the dismissed list: %1").arg(why));
+    }
+}
+
 bool Sessions::save() {
+    if (m_registryBad)
+        return false;
     QJsonArray array;
     for (const auto &s : m_entries)
         array.append(QJsonObject{{"agent", s.agent},     {"label", s.label}, {"topic", s.topic},
@@ -53,9 +189,8 @@ bool Sessions::save() {
                                  {"session_id", s.sessionId}, {"closed_at", s.closedAt}});
     QDir().mkpath(QFileInfo(m_path).absolutePath());
     QSaveFile file(m_path);
-    if (!file.open(QIODevice::WriteOnly))
+    if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(array).toJson()) < 0)
         return false;
-    file.write(QJsonDocument(array).toJson());
     return file.commit();
 }
 
@@ -64,6 +199,7 @@ void Sessions::setLive(const QHash<QString, QString> &live, bool known) {
         return;
     m_live = live;
     m_liveKnown = known;
+    dropLiveDismissed();
     emit changed();
 }
 
@@ -80,6 +216,9 @@ QSet<QString> Sessions::closedAgents() const {
     QSet<QString> agents;
     for (const auto &s : visible())
         agents.insert(s.agent);
+    for (const auto &d : m_dismissed)
+        if (!m_liveKnown || !m_live.contains(d.agent))
+            agents.insert(d.agent);
     return agents;
 }
 
@@ -205,7 +344,9 @@ bool Sessions::close(const QString &agent, const QVariantMap &card, bool stopBac
             m_entries.prepend(s);
             if (!save()) {
                 m_entries = before;
-                fail(agent, tr("Not closing %1: cannot write %2").arg(agent, m_path));
+                fail(agent, m_registryBad
+                                ? tr("Not closing %1: %2 can't be read, so its resume id couldn't be kept").arg(agent, m_path)
+                                : tr("Not closing %1: cannot write %2").arg(agent, m_path));
                 return;
             }
             emit changed();
@@ -252,12 +393,21 @@ void Sessions::waitForExit(const QString &agent, const QString &pane, qint64 dea
                            int answered, std::function<void(Exit)> done) {
     run({"agent", "get", agent}, 15000, [=](bool ok, const QJsonObject &result, const QString &) {
         // Gone when herdr no longer knows the name, or the pane has no agent.
-        if (!ok || result["agent"].toObject()["agent"].toString().isEmpty()) {
+        // Any other failure (a timeout, the server busy) says nothing: ask again.
+        const QString code = result["error"].toObject()["code"].toString();
+        const bool notFound = !ok && (code == QLatin1String("agent_not_found") || code == QLatin1String("not_found"));
+        if (notFound || (ok && result["agent"].toObject()["agent"].toString().isEmpty())) {
             done(Exit::Gone);
             return;
         }
         if (QDateTime::currentMSecsSinceEpoch() >= deadline) {
             done(Exit::TimedOut);
+            return;
+        }
+        if (!ok) {
+            QTimer::singleShot(m_pollInterval, this, [=] {
+                waitForExit(agent, pane, deadline, stopBackground, answered, done);
+            });
             return;
         }
         // Claude asks before exiting with background work running.
@@ -294,7 +444,8 @@ void Sessions::undoClose(const QString &agent, const QString &sessionId, const Q
     for (int i = m_entries.size() - 1; i >= 0; --i)
         if (m_entries[i].sessionId == sessionId)
             m_entries.removeAt(i);
-    save();
+    if (!save())
+        emit notice(tr("%1 is still open, but %2 couldn't be updated: it may still be listed as closed.").arg(agent, m_path));
     m_busy.remove(agent);
     emit changed();
     emit closeFailed(agent, message);
@@ -378,7 +529,9 @@ bool Sessions::open(const QString &sessionId, const QString &label, bool fresh) 
                 for (int i = m_entries.size() - 1; i >= 0; --i)
                     if (!fresh && m_entries[i].sessionId == sessionId)
                         m_entries.removeAt(i);
-                save();
+                if (!save())
+                    emit notice(tr("%1 is running again, but %2 couldn't be updated: it may still be listed as closed.")
+                                    .arg(s.agent, m_path));
                 m_busy.remove(s.agent);
                 emit changed();
                 if (fresh)

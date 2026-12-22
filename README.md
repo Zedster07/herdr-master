@@ -44,6 +44,19 @@ It implements the dashboard side of PROTOCOL.md (`/usr/share/herdr-master/PROTOC
   drop image files on any text box. Copies go to `attachments/` in the state
   folder, show as thumbnails with a ✕, and are sent as `image=` lines under
   the answer or message they belong to (PROTOCOL.md 5.2).
+- **Dismiss** (PROTOCOL.md 29): ✕ on the card of an agent that isn't running
+  puts it away after a confirm. The card file stays, the side panel lists it
+  with **Show again**, and it comes back by itself if the agent runs again.
+- **Projects** (PROTOCOL.md 30, 31): one `project.json` per folder in
+  `~/herdr-master/projects/` adds a bar under the header (Ctrl+0: all
+  projects, Ctrl+1..9: one). Each project has its own board of its agents and
+  its own master: what you answer or type goes to that project's master. The
+  overview shows each project's master, agents, open questions and links.
+- **HQ plugin** (PROTOCOL.md 32, off by default; the menu entry appears once
+  `settings.json` has an `"hq"` object): turn it on in the menu
+  to mirror your answers and card events to company HQ on this PC, with a type
+  picker on each question and an HQ badge in the header. HQ being down changes
+  nothing else.
 - **Close and resume** (PROTOCOL.md 6). ✕ on a card asks first (in red if
   the agent is running), records its Claude session id in `closed.json`,
   interrupts it if busy, sends `/exit`, closes its pane (or its workspace if
@@ -319,7 +332,7 @@ Double-click a card's title (or the ✎ that appears on hover) to give it your o
 
 `kit/build-dist` makes the package for someone else's Omarchy machine, in `~/herdr-master/dist/` with `README-FRIEND.md`. It builds from a clean clone of the committed source. It also puts `install.sh` there (from `kit/install.sh`): it installs the package with pacman, then `herdr`, `claude-code` and `tailscale` only where they have no copy of their own, and starts `tailscaled`. Logging in to Claude and Tailscale is left to the user (it prints the steps).
 
-`kit/publish` puts the committed source on GitHub, and `kit/publish --release` also builds the package and uploads it as release `v<pkgver>` with that installer. The top-level `install.sh` (the curl one-liner) downloads the latest release and runs it. The public repo has its own history: each publish is one commit with exactly HEAD's files. Before pushing, it refuses if any committed file holds a word from `kit/private.json` (not committed: the personal words and PROTOCOL.md's example pairs), a real home path or an email address.
+`kit/publish` puts the committed source on GitHub, and `kit/publish --release` also builds the package and uploads it as release `v<pkgver>` with that installer. The top-level `install.sh` (the curl one-liner) downloads the latest release and runs it. The public repo has its own history: each publish is one commit with exactly HEAD's files. Before pushing, `kit/publish-check` refuses if any committed file, or a file's name, holds a word from `kit/private.json` (not committed: the personal words and PROTOCOL.md's example pairs), a real home path, an email address or one of the generic shapes in `kit/privacy-patterns` (tailnet names, private addresses, token shapes). A binary ships only if `kit/binary-allowlist` names it, and a PNG only without metadata (`kit/png-meta`). Public commits carry the GitHub handle and its noreply address, never the local git identity, and each is checked before the push.
 
 - **What ships:** the app, plus `/usr/share/herdr-master/`: PROTOCOL.md, the watcher, and master's folder (`kit/master/`, with the `herdr-master` and `agent-naming` skills as its project skills in `.claude/skills/`). `kit/make-share` builds that folder. On the author's machine it rewrites PROTOCOL.md's examples into generic ones (pairs in `kit/private.json`), stops the build if any shipped file holds a personal name, a home path or an email address, and refreshes the generic copies in `kit/share/`. Anywhere else (a clone, a `--from-source` build) it ships `kit/share/` as is.
 - **First launch of a new user** (no state folder yet at its default place; `--setup` forces it): the app copies master's folder, skills included, into `~/.local/share/herdr-master/master/`, but never over files the user changed. Nothing goes into `~/.claude`. Master's shipped permissions only allow reading and relaying; anything that runs commands or types into a terminal asks. It starts the herdr server, and asks for Claude Code's one-time login and folder trust with **Set up Claude…**. Then it starts the first master in that folder. PROTOCOL.md section 18 has the details.

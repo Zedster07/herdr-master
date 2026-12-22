@@ -34,7 +34,7 @@ grep -q '^packager = Unknown Packager$' "$work/check/.PKGINFO" || {
 # Personal words (kit/private.json), home paths and email addresses: see
 # kit/privacy-scan. It checks the package and every source file; exit 1 is
 # a find, 2 a check that couldn't run, and both stop the build.
-"$work/dashboard/kit/privacy-scan" "$repo/kit/private.json" "$work/check" "$work/dashboard/src" \
+"$work/dashboard/kit/privacy-scan" "$repo/kit/private.json" "$work/check" "$work/dashboard" \
   || { echo "build-dist: the package didn't pass the privacy check (above)" >&2; exit 1; }
 
 # What goes beside the package: the README and the installer (which names
@@ -44,7 +44,7 @@ grep -q '@PKGFILE@' "$work/install.sh" && { echo "build-dist: install.sh doesn't
 [ -s "$work/dashboard/kit/README-FRIEND.md" ] || { echo "build-dist: README-FRIEND.md is missing" >&2; exit 1; }
 mkdir "$work/beside"
 cp "$work/install.sh" "$work/dashboard/kit/README-FRIEND.md" "$work/beside/"
-"$work/dashboard/kit/privacy-scan" "$repo/kit/private.json" "$work/beside" "$work/dashboard/src" \
+"$work/dashboard/kit/privacy-scan" "$repo/kit/private.json" "$work/beside" "$work/dashboard" \
   || { echo "build-dist: what goes beside the package didn't pass the privacy check (above)" >&2; exit 1; }
 
 mkdir -p "$out"

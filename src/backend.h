@@ -34,10 +34,12 @@
 #include "techwatch.h"
 #include "researchrun.h"
 #include "scout.h"
+#include "projects.h"
 #include "team.h"
 #include "setup.h"
 #include "decisions.h"
 #include "activelinks.h"
+#include "hqclient.h"
 
 struct BackendConfig {
     QString stateDir;    // ~/.local/state/herdr-master
@@ -58,6 +60,8 @@ struct BackendConfig {
     QString herdrSession;          // ~/.config/herdr/session.json
     QString opener = "xdg-open";   // opens links on cards (only on a click)
     QString openers;               // ~/.config/herdr-master/openers.json ("": none)
+    // HQ plugin: the token file ("": ~/.config/herdr-master/hq-token).
+    QString hqTokenFile;
     QString replyAgent = "master"; // whose last reply is shown under the message box
     bool resumeMaster = false;     // bring master back when herdr has none (the app turns it on)
     QString systemctl = "systemctl";  // starts herdr-server.service
@@ -79,6 +83,7 @@ struct BackendConfig {
     QString python = "python3";
     QString storiesSettings;  // ~/.config/herdr-master/settings.json: the folder picked in the app
     // The team (v0.13): team.json ("": none). Without it, no Team view.
+    QString projectsDir;  // one folder per project ("": none)
     QString teamFile;
     bool teamConfigured = false;  // named by the user: its absence is said
     // Tech watch (v0.14): master's techwatch.py ("": none). Its requests
@@ -123,17 +128,20 @@ class Backend : public QObject {
     Q_PROPERTY(bool testTarget READ testTarget CONSTANT)
     Q_PROPERTY(QString stateDir READ stateDir CONSTANT)
     Q_PROPERTY(QString masterStatus READ masterStatus NOTIFY herdrChanged)
+    Q_PROPERTY(QString ownMasterStatus READ ownMasterStatus NOTIFY herdrChanged)
     Q_PROPERTY(bool herdrAvailable READ herdrAvailable NOTIFY herdrChanged)
     Q_PROPERTY(QString herdrError READ herdrError NOTIFY herdrChanged)
     Q_PROPERTY(int revision READ revision NOTIFY outboxChanged)
     Q_PROPERTY(int pendingCount READ pendingCount NOTIFY outboxChanged)
     Q_PROPERTY(bool sending READ sending NOTIFY outboxChanged)
     Q_PROPERTY(QString deliveryError READ deliveryError NOTIFY outboxChanged)
+    Q_PROPERTY(QString deliveryTarget READ deliveryTarget NOTIFY outboxChanged)
     Q_PROPERTY(QString appendError READ appendError NOTIFY outboxChanged)
     Q_PROPERTY(QVariantList pendingMessages READ pendingMessages NOTIFY outboxChanged)
     Q_PROPERTY(int draftRevision READ draftRevision NOTIFY draftsChanged)
     Q_PROPERTY(QVariantList closedSessions READ closedSessions NOTIFY sessionsChanged)
     Q_PROPERTY(int sessionsRevision READ sessionsRevision NOTIFY sessionsChanged)
+    Q_PROPERTY(QVariantList dismissedCards READ dismissedCards NOTIFY sessionsChanged)
     Q_PROPERTY(QVariantList idleWorkspaces READ idleWorkspaces NOTIFY workspacesChanged)
     Q_PROPERTY(int workspacesRevision READ workspacesRevision NOTIFY workspacesChanged)
     Q_PROPERTY(QString homePath READ homePath CONSTANT)
@@ -150,6 +158,17 @@ class Backend : public QObject {
     Q_PROPERTY(ResearchRun *research READ research CONSTANT)
     Q_PROPERTY(Scout *scout READ scout CONSTANT)
     Q_PROPERTY(Team *team READ team CONSTANT)
+    Q_PROPERTY(Projects *projects READ projects CONSTANT)
+    // {working, blocked, idle}: herdr's agents beside master.
+    // The project whose board is shown ("" without projects), the master
+    // that gets what you type there, and a number that changes with herdr's agents.
+    Q_PROPERTY(QString shownProject READ shownProject NOTIFY shownProjectChanged)
+    Q_PROPERTY(QString shownTarget READ shownTarget NOTIFY shownProjectChanged)
+    Q_PROPERTY(int liveRevision READ liveRevision NOTIFY herdrChanged)
+    Q_PROPERTY(HqClient *hq READ hq CONSTANT)
+    // The HQ plugin's menu entry shows only for someone who opted in: "hq" is
+    // in settings.json (hand-written, or saved after turning it on).
+    Q_PROPERTY(bool hqAvailable READ hqAvailable NOTIFY settingsChanged)
     Q_PROPERTY(Decisions *decisions READ decisions CONSTANT)
     Q_PROPERTY(ActiveLinks *activeLinks READ activeLinks CONSTANT)
     Q_PROPERTY(bool notifications READ notifications WRITE setNotifications NOTIFY settingsChanged)
@@ -172,6 +191,8 @@ public:
     bool testTarget() const { return m_config.target != "master"; }
     QString stateDir() const { return m_config.stateDir; }
     QString masterStatus() const;
+    // The app's own master, whatever board is shown.
+    QString ownMasterStatus() const;
     bool herdrAvailable() const { return m_herdr.available(); }
     QString herdrError() const { return m_herdr.error(); }
     int revision() const { return m_revision; }
@@ -256,6 +277,11 @@ public:
     // stopBackground: the user confirmed closing although the agent has
     // background tasks (section 8).
     Q_INVOKABLE bool closeAgent(const QString &agent, bool stopBackground = false);
+    // The card of an agent that isn't running: put away, and shown again.
+    Q_INVOKABLE bool dismissCard(const QString &agent);
+    Q_INVOKABLE bool restoreCard(const QString &agent);
+    Q_INVOKABLE int openQuestions(const QString &agent) const;
+    QVariantList dismissedCards() const;
     // What a failed close left to say on the card, until dismissed.
     Q_INVOKABLE QString closeError(const QString &agent) const { return m_closeErrors.value(agent); }
     Q_INVOKABLE void dismissCloseError(const QString &agent);
@@ -348,6 +374,23 @@ public:
     }
     Q_INVOKABLE bool resendTech(const QString &id);
     Team *team() { return &m_team; }
+    Projects *projects() { return &m_projects; }
+    QString deliveryTarget() const { return m_outbox.lastErrorTarget().isEmpty() ? m_config.target : m_outbox.lastErrorTarget(); }
+    QString shownProject() const { return m_shownProject; }
+    QString shownTarget() const;
+    int liveRevision() const { return m_liveRevision; }
+    // Which board to show (an id from projects.list); "" is this app's own.
+    Q_INVOKABLE void showProject(const QString &id);
+    // The project an agent belongs to ("" without projects).
+    Q_INVOKABLE QString projectOf(const QString &agent) const;
+    // herdr's status of an agent ("gone" if it isn't there, "offline" without herdr).
+    Q_INVOKABLE QString statusOf(const QString &agent) const;
+    Q_INVOKABLE bool isMasterAgent(const QString &agent) const;
+    // The master that gets what is said about this agent's card.
+    Q_INVOKABLE QString targetFor(const QString &agent) const;
+    Q_INVOKABLE bool hasCard(const QString &agent) const { return !m_cards.card(agent).isEmpty(); }
+    Q_INVOKABLE int projectOpen(const QString &id) const;
+    Q_INVOKABLE QVariantMap agentCountsOf(const QString &id) const;
     // Decisions (v0.18): the inbox of what waits on the user.
     Decisions *decisions() { return &m_decisions; }
     ActiveLinks *activeLinks() { return &m_activeLinks; }
@@ -386,6 +429,14 @@ public:
     bool notifications() const { return m_notifyOn; }
     void setNotifications(bool on);
     bool notificationsAvailable() const { return m_config.notifySink != nullptr; }
+    // HQ plugin: the settings (the checkbox and the URL field). Turning it on
+    // re-reads the token; the URL must be loopback.
+    HqClient *hq() { return &m_hq; }
+    // Where the opener's per-click status files go (public for the tests).
+    static QString openStatusDir();
+    // configure() runs only once "hq" is in settings.json, so this is enough.
+    bool hqAvailable() const { return m_hqConfigured; }
+    Q_INVOKABLE void setHq(bool on, const QString &url);
     bool windowActive() const { return m_windowActive; }
     void setWindowActive(bool on);
     // A notification's option button: answers that one question exactly as
@@ -400,6 +451,7 @@ public:
     QList<NotifyItem> notifyItems() const;
 
 signals:
+    void shownProjectChanged();
     void labelsChanged();
     void linksChanged();
     void herdrChanged();
@@ -414,11 +466,12 @@ signals:
     void workspacesChanged();
 
 private:
-    void updateAnswered();
+    bool updateAnswered();  // true when a question was retired (see m_retired)
     // Queues answers as one batch (section 5.1) and clears their drafts.
     bool queueAnswers(const QString &card, const QList<Protocol::Answer> &answers);
     void loadSettings();
     bool saveSettings();
+    QJsonObject settingsObject() const;
     void updateProvisional();
     void loadDrafts();
     bool addImages(const QString &key, const QStringList &paths);
@@ -426,6 +479,12 @@ private:
 
     BackendConfig m_config;
     Outbox m_outbox;
+    // HQ plugin: off unless settings.json says "hq": {"enabled": true}.
+    HqClient m_hq{m_config.hqTokenFile.isEmpty() ? QDir::homePath() + "/.config/herdr-master/hq-token"
+                                                  : m_config.hqTokenFile};
+    bool m_hqConfigured = false;  // "hq" is in settings.json (only then is it written back)
+    bool m_hqEnabled = false;
+    QString m_hqUrl = "http://127.0.0.1:7171";
     CardModel m_cards;
     SectionModel m_needs{"needs", &m_cards};
     SectionModel m_running{"running", &m_cards};
@@ -441,9 +500,19 @@ private:
     // Agents this app started: label, title and how, for their provisional card.
     QHash<QString, QVariantMap> m_started;
     QSet<QString> m_reopened;
+    // "card/question" -> how many outbox entries existed when master dropped
+    // that question from the card: older answers don't answer a reused id.
+    QHash<QString, int> m_retired;
+    QString m_draftSaveError;  // the last drafts save problem, said once
+    bool m_draftsBad = false;  // the drafts file couldn't be read (or copied): never saved over
     LinkProbe m_probe;
     Labels m_labels{m_config.stateDir + "/labels.json"};
     int m_labelsRevision = 0;
+    QString m_shownProject;  // see showProject()
+    int m_liveRevision = 0;
+    QString ownProject() const;
+    void applyProject();
+    void updateReplyAgent();
     bool m_herdrSeen = false;  // setup: herdr found, its server started if down
     MasterKeeper m_keeper{MasterKeeper::Config{
         m_config.program, m_config.replyAgent, QStringLiteral("🎩 master"), QDir::homePath(),
@@ -467,7 +536,6 @@ private:
     void renameWorkspace(const QString &workspace, const QString &agent, const QString &label);
     QHash<QString, QString> m_renaming;  // workspace -> label waiting for the running rename
     Opener m_opener{m_config.openers, m_config.opener, openStatusDir()};
-    static QString openStatusDir();
     QSet<QString> m_unnamed;  // card files herdr has no live agent for
     void checkUnnamed();
     Updater m_updater{m_config.userBinary, m_config.buildInfo, m_config.running};
@@ -487,6 +555,7 @@ private:
                                       m_config.phonePort, m_config.phoneHttpsPort}};
     Stories m_stories{Stories::Config{m_config.storiesDir, m_config.stateDir, m_config.python, m_config.storiesSettings}};
     Team m_team{m_config.teamFile, m_config.teamConfigured};
+    Projects m_projects{m_config.projectsDir};
     void updateStoryAgents();
     TechWatch m_tech{TechWatch::Config{m_config.stateDir.isEmpty() ? QString() : m_config.stateDir + "/techwatch/requests",
                                        m_config.techwatchScript, m_config.python,

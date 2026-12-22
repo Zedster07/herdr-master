@@ -32,6 +32,11 @@
         <file alias="UsageDialog.qml">UsageDialog.qml</file>
         <file alias="BurgerMenu.qml">BurgerMenu.qml</file>
         <file alias="UpdatesDialog.qml">UpdatesDialog.qml</file>
+        <file alias="DismissDialog.qml">DismissDialog.qml</file>
+        <file alias="HqBadge.qml">HqBadge.qml</file>
+        <file alias="HqDialog.qml">HqDialog.qml</file>
+        <file alias="ProjectBar.qml">ProjectBar.qml</file>
+        <file alias="ProjectsView.qml">ProjectsView.qml</file>
         <file alias="fitwords.js">fitwords.js</file>
         <file alias="WrapCheckBox.qml">WrapCheckBox.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>

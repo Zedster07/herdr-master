@@ -2,6 +2,9 @@
 # The privacy check of the shareable package (kit/build-dist), on its own so
 # it can be tested without building one:
 #   kit/privacy-scan <private.json> <extracted package> <source folder>
+# The source folder is the repo (a clean clone): every file in it but .git,
+# build output, kit/private.json itself and LICENSE (the author's name, on
+# purpose).
 # Exit 0: nothing personal found. 1: found (listed on stderr). 2: the check
 # couldn't run, which must stop a build as surely as a find.
 #
@@ -19,6 +22,11 @@
 #   where the full check applies.
 # - Any other file with binary bytes (a NUL): the full check on its raw
 #   bytes and on its printable strings, with no exception.
+# - Source text files: the same pattern as kit/publish-check
+#   (kit/privacy-pattern), which keeps the docs' examples (/home/you,
+#   me@example.com). Package text files: also the generic shapes in
+#   kit/privacy-patterns (tailnet names, private addresses, token shapes,
+#   home slugs). PNG files: no metadata chunks (kit/png-meta).
 set -uo pipefail
 
 [ $# -eq 3 ] || { echo "usage: kit/privacy-scan <private.json> <extracted package> <source folder>" >&2; exit 2; }
@@ -34,16 +42,29 @@ if not isinstance(w, list) or not w or not all(isinstance(x, str) and x for x in
     sys.exit("privacy-scan: " + sys.argv[1] + ": \"words\" must be a non-empty list of strings")
 print("|".join(x.replace("\\b", "") for x in w))' "$private")" \
   || { echo "privacy-scan: can't read the personal words, so the check can't run" >&2; exit 2; }
+kit="$(cd "$(dirname "$0")" && pwd)"
+[ -s "$kit/privacy-patterns" ] || { echo "privacy-scan: $kit/privacy-patterns is missing" >&2; exit 2; }
+shapes="$(grep -v -e '^#' -e '^$' "$kit/privacy-patterns" | paste -sd'|')"
+[ -n "$shapes" ] || { echo "privacy-scan: no patterns in $kit/privacy-patterns" >&2; exit 2; }
+# Committed text: the same pattern as kit/publish-check (the docs' examples kept).
+committed="$("$kit/privacy-pattern" "$private")" || { echo "privacy-scan: the privacy pattern couldn't be built" >&2; exit 2; }
 home='/home/[A-Za-z0-9_-]+'
 email='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}'
 full="$words|$home|$email"
 # In an ELF's strings: an address with at least two characters before the @.
 email_elf='[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9-]+\.[A-Za-z]{2,}'
 
-mapfile -t sources < <(find "$srcdir" -type f \( -name '*.qml' -o -name '*.js' -o -name '*.json' \
-                              -o -name '*.html' -o -name '*.css' -o -name '*.svg' -o -name '*.qrc' \
-                              -o -name '*.ts' -o -name '*.py' -o -name '*.sh' \
-                              -o -name '*.cpp' -o -name '*.h' \))
+# The repo's committed files (a clean clone has nothing else), or every file
+# of a plain folder; never .git, build output, the word list or LICENSE.
+if [ -e "$srcdir/.git" ]; then
+  mapfile -t sources < <(git -C "$srcdir" -c core.quotepath=false ls-files -z | tr '\0' '\n' \
+                           | grep -v -x -e kit/private.json -e kit/test.env -e LICENSE | sed "s#^#$srcdir/#")
+else
+  mapfile -t sources < <(find "$srcdir" \( -name .git -o -name __pycache__ -o -path "$srcdir/build" \
+                                -o -path "$srcdir/pkgbuild/src" -o -path "$srcdir/pkgbuild/pkg" \) -prune -o -type f \
+                                ! -path "$srcdir/kit/private.json" ! -path "$srcdir/kit/test.env" \
+                                ! -path "$srcdir/LICENSE" ! -name '*.pkg.tar.*' -print)
+fi
 [ "${#sources[@]}" -gt 10 ] || { echo "privacy-scan: found only ${#sources[@]} source files to check" >&2; exit 2; }
 mapfile -t files < <(find "$pkgdir" -type f)
 [ "${#files[@]}" -gt 0 ] || { echo "privacy-scan: the package folder is empty" >&2; exit 2; }
@@ -73,7 +94,25 @@ found="$(
       [ -z "$hits" ] || sed "s#^#$f:#" <<<"$hits"
     fi
   done
-  scan -oiHE "$full" "${sources[@]}"
+  for f in "${sources[@]}"; do
+    if [ ! -s "$f" ] || grep -qI '' "$f"; then
+      scan -oiHP "$committed" "$f"
+    else
+      scan -aoiHE "$words|$home" "$f"
+    fi
+  done
+  # Text files of the package: the generic shapes too.
+  for f in "${files[@]}"; do
+    [ "${f#"$pkgdir"/}" = usr/share/licenses/herdr-master/LICENSE ] && continue
+    if [ ! -s "$f" ] || grep -qI '' "$f"; then scan -oiHP "$shapes" "$f"; fi
+  done
+  # Pictures: no comment, path or time in their metadata.
+  mapfile -t pngs < <(printf '%s\n' "${sources[@]}" "${files[@]}" | grep -i '\.png$')
+  if [ "${#pngs[@]}" -gt 0 ]; then
+    meta="$("$kit/png-meta" "${pngs[@]}" 2>&1)"; rc=$?
+    [ "$rc" -le 1 ] || { echo "privacy-scan: $meta" >&2; echo failed >"$marker"; }
+    [ -z "$meta" ] || [ "$rc" -ne 1 ] || sed -e 's/^png-meta: metadata in //' -e 's/ (strip.*$//' -e 's/: \(.*\)$/:png \1/' <<<"$meta"
+  fi
 )"
 [ ! -s "$marker" ] || { echo "privacy-scan: the check failed to run" >&2; exit 2; }
 found="$(sed -e "s#^$pkgdir/#package: #" -e "s#^$srcdir/#source: #" <<<"$found" | grep -v ':/home/you$' | grep -v '^$' || true)"

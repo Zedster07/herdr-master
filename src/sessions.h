@@ -20,6 +20,17 @@ struct ClosedSession {
     QString error;  // last resume error, in memory only
 };
 
+// A card of an agent that isn't running, put away by the user ($S/dismissed.json).
+// There's no session to resume; the card file stays.
+struct DismissedCard {
+    QString agent;
+    QString label;
+    QString topic;
+    QString headline;
+    QString dismissedAt;
+    bool told = false;  // master was told its questions won't be answered
+};
+
 // Closing agents from the app and resuming them later (PROTOCOL.md section 6).
 // The registry, $S/closed.json, lists sessions the user closed, newest first.
 // Closing captures the Claude session id from the live pane first and refuses
@@ -43,8 +54,16 @@ public:
     static QList<ClosedSession> visible(const QList<ClosedSession> &entries, const QHash<QString, QString> &live,
                                         bool known);
     QList<ClosedSession> visible() const { return visible(m_entries, m_live, m_liveKnown); }
-    // Agents whose card leaves the grid: closed here and not live.
+    // Agents whose card leaves the grid: closed or dismissed here, and not live.
     QSet<QString> closedAgents() const;
+
+    // Puts away the card of an agent herdr doesn't run (PROTOCOL.md 29).
+    // False, with `why`, when it may be running or it can't be saved.
+    bool dismiss(const QString &agent, const QVariantMap &card, bool told, QString *why);
+    // Shows a dismissed card again. `told` says what was dismissed with it.
+    bool restore(const QString &agent, bool *told, QString *why);
+    // Newest first. An entry goes for good once its agent is seen running.
+    const QList<DismissedCard> &dismissed() const { return m_dismissed; }
 
     // The pid of the foreground process named claude in `herdr pane
     // process-info` output, or 0.
@@ -84,6 +103,10 @@ signals:
     void failed(const QString &agent, const QString &message);
     // Claude didn't exit: the registry entry is gone again, the agent is open.
     void closeFailed(const QString &agent, const QString &message);
+    // dismissed.json couldn't be read or written.
+    void notice(const QString &text);
+    // An agent master was told about (its card dismissed) is running again.
+    void dismissedReturned(const QString &agent);
 
 private:
     using Done = std::function<void(bool ok, const QJsonObject &result, const QString &error)>;
@@ -95,9 +118,20 @@ private:
     void undoClose(const QString &agent, const QString &sessionId, const QString &message);
     void fail(const QString &agent, const QString &message);
     bool open(const QString &sessionId, const QString &label, bool fresh);
+    QString dismissedPath() const;
+    // False when the file is there but can't be read: it is never overwritten.
+    bool readDismissed(QList<DismissedCard> *out, QString *why) const;
+    bool saveDismissed(const QList<DismissedCard> &entries, QString *why);
+    void dropLiveDismissed();
+    QList<DismissedCard> m_dismissed;
+    // Seen running, but their entry couldn't be taken out of the file yet:
+    // ignored when it is read, and tried again.
+    QSet<QString> m_returned;
+    QString m_returnedError;  // said once, not on every retry
     QString m_teamFile;
 
     QString m_path;
+    bool m_registryBad = false;  // closed.json couldn't be read: never saved over
     QString m_program;
     QString m_claudeSessionsDir;
     QList<ClosedSession> m_entries;

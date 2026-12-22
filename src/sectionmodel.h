@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QSortFilterProxyModel>
+#include <functional>
 
 #include "cardmodel.h"
 
@@ -21,6 +22,8 @@ public:
     int openTotal() const;
     // The agents in row order, for the tests.
     QStringList agents() const;
+    // Only the agents this accepts (a project's board); none: every card.
+    void setAccept(std::function<bool(const QString &agent)> accept);
 
 signals:
     void countsChanged();
@@ -31,4 +34,5 @@ protected:
 
 private:
     QString m_section;
+    std::function<bool(const QString &)> m_accept;
 };

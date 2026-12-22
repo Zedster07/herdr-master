@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""List PNG files that carry anything but the picture.
+
+  kit/png-meta <file.png>...
+
+Only the chunks that make up the picture pass (an allowlist); text, EXIF,
+time, colour profiles, private chunks and bytes after the end are refused.
+Exit 0: none has any. 1: some do (listed on stderr). 2: a file isn't a PNG
+or can't be read: a check that didn't run is never a pass. A screenshot tool
+can put a comment, a path or the time it was taken in these chunks; the
+picture itself has to be looked at by a person.
+"""
+import struct
+import sys
+
+PICTURE = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"sBIT", b"pHYs", b"bKGD"}
+
+
+def chunks(path):
+    with open(path, "rb") as f:
+        if f.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("not a PNG")
+        while True:
+            head = f.read(8)
+            if len(head) < 8:
+                raise ValueError("cut short")
+            length, kind = struct.unpack(">I4s", head)
+            yield kind
+            f.seek(length + 4, 1)
+            if kind == b"IEND":
+                if f.read(1):
+                    yield b"data after IEND"
+                return
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    bad, broken = [], []
+    for path in sys.argv[1:]:
+        try:
+            found = sorted({k.decode("latin-1") for k in chunks(path) if k not in PICTURE})
+        except (OSError, ValueError) as e:
+            broken.append(f"{path}: {e}")
+            continue
+        if found:
+            bad.append(f"{path}: {', '.join(found)}")
+    for line in broken:
+        print(f"png-meta: can't check {line}", file=sys.stderr)
+    for line in bad:
+        print(f"png-meta: metadata in {line} (strip it, e.g. with oxipng --strip all)", file=sys.stderr)
+    sys.exit(2 if broken else 1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

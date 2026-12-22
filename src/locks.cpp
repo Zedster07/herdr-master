@@ -113,8 +113,29 @@ void Locks::reload() {
     }
     // A file that can't be read as a whole: the locks shown so far stay,
     // with the error under them, rather than vanishing mid-run.
-    if (fileBad)
-        locks = m_locks;
+    if (fileBad) {
+        // The locks shown so far stay, but they still end on time: work out
+        // "expired" and the next timer from them again.
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        qint64 nextEnd = -1;
+        locks.clear();
+        for (const auto &v : m_locks) {
+            QVariantMap lock = v.toMap();
+            const qint64 until = lock["until"].toLongLong();
+            const bool expired = until <= now;
+            if (expired && now - until > kShowEnded)
+                continue;
+            lock["expired"] = expired;
+            const qint64 end = expired ? until + kShowEnded : until;
+            if (nextEnd < 0 || end < nextEnd)
+                nextEnd = end;
+            locks.append(lock);
+        }
+        if (nextEnd > 0)
+            m_expiry.start(int(qBound(qint64(50), nextEnd - now + 50, qint64(3600 * 1000))));
+        else
+            m_expiry.stop();
+    }
     if (locks == m_locks && error == m_error)
         return;
     m_locks = locks;

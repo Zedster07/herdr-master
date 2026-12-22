@@ -58,6 +58,7 @@
 #include <QNetworkInterface>
 #include <QTextFragment>
 #include "outbox.h"
+#include "startup.h"
 #include "protocol.h"
 #include "sessions.h"
 #include "workspaces.h"
@@ -113,6 +114,7 @@ def ok(r): print(json.dumps({"result": r})); sys.exit(0)
 def err(c, m): print(json.dumps({"error": {"code": c, "message": m}})); sys.exit(1)
 cmd = " ".join(a[:2])
 if cmd == "agent get":
+    if has("getdown"): err("server_unavailable", "herdr server not running")
     if has("gone"): err("agent_not_found", "agent target %s not found" % a[2])
     ok({"agent": {"agent": "claude", "name": a[2], "pane_id": "w9:p1", "workspace_id": "w9", "cwd": "/fallback",
                   "agent_status": read("status", "idle")}})
@@ -389,10 +391,117 @@ struct FakeReleaseFeed {
     }
 };
 
+// A stand-in for the HQ service: canned HTTP on a loopback port.
+// Records every request. No QHttpServer (optional in this build).
+class FakeHq : public QObject {
+public:
+    struct Request {
+        QByteArray method, path, auth, contentType, body;
+    };
+    QList<Request> requests;
+    int connections = 0;
+    // status code and body for a request; the default answers HQ's own shapes.
+    std::function<QPair<int, QByteArray>(const Request &)> handler = [](const Request &r) {
+        if (r.path == "/plugin/v1/status")
+            return qMakePair(200, QByteArray(R"({"ok":true,"badge":{"online":true,"version":"1","review_waiting":2,)"
+                                             R"("answers_waiting":1,"confirmed_today":0,"feeds_failing":[],"feeds_warnings":[]}})"));
+        return qMakePair(200, QByteArray(R"({"ok":true,"sessions_ended":0})"));
+    };
+
+    FakeHq() {
+        connect(&m_server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *s = m_server.nextPendingConnection()) {
+                ++connections;
+                connect(s, &QTcpSocket::readyRead, this, [this, s] { read(s); });
+                connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+    }
+    bool listen(quint16 port = 0) { return m_server.listen(QHostAddress::LocalHost, port); }
+    void stop() { m_server.close(); }
+    quint16 port() const { return m_server.serverPort(); }
+    QString url() const { return QString("http://127.0.0.1:%1").arg(port()); }
+    QList<Request> posts() const {
+        QList<Request> out;
+        for (const auto &r : requests)
+            if (r.method == "POST")
+                out << r;
+        return out;
+    }
+
+private:
+    void read(QTcpSocket *s) {
+        QByteArray &buffer = m_buffers[s];
+        buffer += s->readAll();
+        const int end = buffer.indexOf("\r\n\r\n");
+        if (end < 0)
+            return;
+        const QList<QByteArray> head = buffer.left(end).split('\n');
+        Request r;
+        const QList<QByteArray> first = head.first().trimmed().split(' ');
+        r.method = first.value(0);
+        r.path = first.value(1);
+        int length = 0;
+        for (const auto &line : head.mid(1)) {
+            const int colon = line.indexOf(':');
+            const QByteArray key = line.left(colon).trimmed().toLower();
+            const QByteArray value = line.mid(colon + 1).trimmed();
+            if (key == "content-length")
+                length = value.toInt();
+            else if (key == "authorization")
+                r.auth = value;
+            else if (key == "content-type")
+                r.contentType = value;
+        }
+        if (buffer.size() < end + 4 + length)
+            return;
+        r.body = buffer.mid(end + 4, length);
+        m_buffers.remove(s);
+        requests << r;
+        const auto [status, body] = handler(r);
+        s->write("HTTP/1.1 " + QByteArray::number(status) + " X\r\nContent-Type: application/json\r\nContent-Length: "
+                 + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        s->disconnectFromHost();
+    }
+    QTcpServer m_server;
+    QHash<QTcpSocket *, QByteArray> m_buffers;
+};
+
+static const char *kHqSecret = "s3cr3t-tok3n-ZZ9";
+static QStringList g_logLines;
+static QtMessageHandler g_previousHandler = nullptr;
+static void captureLog(QtMsgType type, const QMessageLogContext &context, const QString &message) {
+    g_logLines << message;
+    if (g_previousHandler)
+        g_previousHandler(type, context, message);
+}
+
+// A token file the way the main session writes it (mode 600).
+static QString hqTokenFile(const QString &dir, const QByteArray &content = QByteArray("Authorization: Bearer ") + kHqSecret + "\n",
+                           QFile::Permissions mode = QFile::ReadOwner | QFile::WriteOwner) {
+    const QString path = dir + "/hook-auth.d/herdr-app";
+    write(path, content);
+    QFile::setPermissions(path, mode);
+    return path;
+}
+
 class HerdrMasterTests : public QObject {
     Q_OBJECT
+    std::unique_ptr<QTemporaryDir> m_home;
 
 private slots:
+    // The tests start from the user's home folder in places (a new agent's
+    // folder, the installer's terminal): a run with a HOME that doesn't
+    // exist (a CI box, a fake user) gets a scratch one.
+    void initTestCase()
+    {
+        if (!QFileInfo(QDir::homePath()).isDir()) {
+            m_home.reset(new QTemporaryDir);
+            QVERIFY(m_home->isValid());
+            qputenv("HOME", m_home->path().toUtf8());
+        }
+    }
+
     // v0.22: which model an agent starts with. The C++ and the shipped
     // agent-model.py must give the same answers.
     void modelsFollowTheRoleAndNeverFable()
@@ -1108,7 +1217,7 @@ private slots:
     // real addresses, home paths and private words anywhere don't.
     void privacyScanTellsNoiseFromAddresses()
     {
-        const QString script = QDir(QCoreApplication::applicationDirPath()).filePath("../../kit/privacy-scan");
+        const QString script = QDir(QStringLiteral(SRCDIR "/..")).filePath("kit/privacy-scan");
         QVERIFY(QFile::exists(script));
         QTemporaryDir dir;
         write(dir.filePath("private.json"), R"({"words": ["zorblax", "\\bquim\\b"]})");
@@ -1578,6 +1687,138 @@ private slots:
         QCOMPARE(lines(path).size(), 2);
     }
 
+    // Messages go to the agent they were meant for, and a master that isn't
+    // running doesn't hold back the messages for the others.
+    void outboxRoutesPerTargetAndOneFailureDoesNotBlockTheRest()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("outbox.jsonl");
+        const QString herdr = dir.filePath("herdr");
+        write(herdr, QString("#!/bin/sh\n"
+                             "if [ \"$3\" = shop ] && [ -e '%1/down' ]; then echo '{\"error\":{\"code\":\"agent_not_found\",\"message\":\"gone\"}}'; exit 1; fi\n"
+                             "printf '%s|%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> '%1/calls'\n").arg(dir.path()).toUtf8());
+        QFile::setPermissions(herdr, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        write(dir.filePath("down"), "");
+        Outbox outbox(path, herdr, "master");
+        outbox.setRetryInterval(300);
+        outbox.setCardTarget([](const QString &card) { return card == "forge" ? QString("shop") : QString(); });
+        outbox.load();
+        auto send = [&](const QString &card, const QString &message) {
+            OutboxEntry e;
+            e.card = card;
+            e.message = message;
+            return outbox.enqueue(e);
+        };
+        send("forge", "[dashboard] card=forge action=status");  // shop is down
+        send("backend", "[dashboard] card=backend action=status");
+        send("forge", "[dashboard] card=forge action=status2");
+        QTRY_COMPARE(callLines(dir.path()), QStringList({"agent|prompt|master|[dashboard] card=backend action=status"}));
+        QCOMPARE(outbox.pendingCount(), 2);
+        QCOMPARE(outbox.lastErrorTarget(), QString("shop"));
+        // Back up: in the order they were sent, to shop.
+        QFile::remove(dir.filePath("down"));
+        QTRY_COMPARE(outbox.pendingCount(), 0);
+        QCOMPARE(callLines(dir.path()).mid(1),
+                 QStringList({"agent|prompt|shop|[dashboard] card=forge action=status",
+                              "agent|prompt|shop|[dashboard] card=forge action=status2"}));
+        // The target is in the file, so a restart sends to the same place.
+        QCOMPARE(lines(path)[0]["target"].toString(), QString("shop"));
+        QCOMPARE(lines(path)[1]["target"].toString(), QString("master"));
+    }
+
+    // A project that changed master while a message waited: it goes to the new one.
+    void queuedCardMessagesFollowTheProjectsCurrentMaster()
+    {
+        QTemporaryDir dir;
+        const QString herdr = dir.filePath("herdr");
+        write(herdr, QString("#!/bin/sh\n"
+                             "if [ \"$3\" = old ]; then echo '{\"error\":{\"code\":\"agent_not_found\",\"message\":\"gone\"}}'; exit 1; fi\n"
+                             "printf '%s|%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> '%1/calls'\n").arg(dir.path()).toUtf8());
+        QFile::setPermissions(herdr, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        Outbox outbox(dir.filePath("outbox.jsonl"), herdr, "master");
+        outbox.setRetryInterval(200);
+        QString master = "old";
+        outbox.setCardTarget([&](const QString &) { return master; });
+        outbox.load();
+        OutboxEntry e;
+        e.card = "forge";
+        e.message = "[dashboard] card=forge action=status";
+        outbox.enqueue(e);
+        QTRY_COMPARE(outbox.lastErrorTarget(), QString("old"));
+        master = "new";
+        QTRY_COMPARE(outbox.pendingCount(), 0);
+        QCOMPARE(callLines(dir.path()), QStringList({"agent|prompt|new|[dashboard] card=forge action=status"}));
+    }
+
+    // One folder per project: its agents are its master, "agents" and the
+    // names under team/. Boards show only theirs, and messages follow.
+    void projectBoardsAndRouting()
+    {
+        QTemporaryDir dir;
+        const QString projects = dir.filePath("projects");
+        QDir(projects).mkpath("shop/team");
+        write(projects + "/shop/project.json", QJsonDocument(QJsonObject{
+            {"name", "shop"}, {"order", 2}, {"master", "shop"}, {"agents", QJsonArray{"scribe"}},
+            {"gitlab", QJsonObject{{"group", "acme/shop"}, {"url", "https://git.example/acme/shop"}}}}).toJson());
+        write(projects + "/shop/team/forge.md", "brief");
+        QDir(projects).mkpath("base");
+        write(projects + "/base/project.json", R"({"name":"base","order":1,"master":"master"})");
+        QDir(dir.path()).mkpath("cards");
+        for (const char *agent : {"master", "backend", "shop", "forge", "critic", "scribe"})
+            write(dir.filePath(QString("cards/%1.json").arg(agent)), QString(R"({"agent":"%1","state":"needs_you","questions":[{"id":"q1","text":"?"}]})").arg(agent).toUtf8());
+        // critic has no brief of its own yet: nobody claims it, so it's base's.
+        write(dir.filePath("topology.json"), R"({"workspaces":[],"panes":[],"agents":[]})");
+        QLocalServer server;
+        QVERIFY(server.listen(dir.filePath("herdr.sock")));
+        BackendConfig config{dir.path(), "master", fakeTopologyHerdr(dir.path()), dir.filePath("herdr.sock")};
+        config.claudeSessions = dir.filePath("claude-sessions");
+        config.claudeProjects = dir.filePath("projects-claude");
+        config.projectsDir = projects;
+        Backend backend(config);
+        backend.start();
+        QTRY_VERIFY(backend.herdrAvailable());
+        QTRY_COMPARE(backend.cards()->rowCount(), 6);
+        QCOMPARE(backend.shownProject(), QString("base"));
+        const auto links = backend.projects()->list()[1].toMap().value("links").toList();
+        QCOMPARE(links.size(), 1);
+        QCOMPARE(links[0].toMap().value("text").toString(), QString("GitLab: acme/shop"));
+        QCOMPARE(links[0].toMap().value("url").toString(), QString("https://git.example/acme/shop"));
+
+        auto board = [&] {
+            QStringList all = backend.needsCards()->agents() + backend.runningCards()->agents()
+                              + backend.backgroundCards()->agents() + backend.idleCards()->agents();
+            all.sort();
+            return all;
+        };
+        QCOMPARE(board(), QStringList({"backend", "critic", "master"}));
+        QCOMPARE(backend.projectOf("forge"), QString("shop"));
+        QCOMPARE(backend.projectOf("scribe"), QString("shop"));
+        QCOMPARE(backend.projectOf("backend"), QString("base"));
+        QVERIFY(backend.isMasterAgent("shop"));
+        QVERIFY(!backend.isMasterAgent("forge"));
+        QCOMPARE(backend.projectOpen("shop"), 3);
+        QCOMPARE(backend.projectOpen("base"), 3);
+        QCOMPARE(backend.shownTarget(), QString("master"));
+
+        backend.showProject("shop");
+        QCOMPARE(board(), QStringList({"forge", "scribe", "shop"}));
+        QCOMPARE(backend.shownTarget(), QString("shop"));
+        QVERIFY(backend.sendGeneral("status please"));
+        QVERIFY(!backend.dismissCard("shop"));  // a master isn't closed from a card
+        backend.showProject("base");
+        QVERIFY(backend.sendGeneral("and you?"));
+        backend.showProject("nowhere");  // unknown: back to its own
+        QCOMPARE(backend.shownProject(), QString("base"));
+        const auto out = lines(dir.filePath("outbox.jsonl"));
+        QCOMPARE(out.size(), 2);
+        QCOMPARE(out[0]["target"].toString(), QString("shop"));
+        QCOMPARE(out[1]["target"].toString(), QString("master"));
+        QTRY_COMPARE(backend.pendingCount(), 0);
+        const QStringList calls = callLines(dir.path());
+        QVERIFY(calls.contains("agent|prompt|shop|[dashboard] general: status please"));
+        QVERIFY(calls.contains("agent|prompt|master|[dashboard] general: and you?"));
+    }
+
     void outboxReplaysUndeliveredInOrderOnStart()
     {
         QTemporaryDir dir;
@@ -2024,6 +2265,137 @@ private slots:
         QCOMPARE(again.entries().size(), 2);
         QCOMPARE(again.entries()[1].sessionId, QString("s2"));
         QCOMPARE(again.entries()[1].cwd, QString("/b"));
+    }
+
+    // A card of an agent that isn't running can be put away (section 29).
+    void dismissedCardsHideUntilTheAgentRunsAgain()
+    {
+        QTemporaryDir dir;
+        const QVariantMap card{{"label", "Bug"}, {"headline", "h"}};
+        QString why;
+        {
+            Sessions sessions(dir.filePath("closed.json"), "herdr", dir.path());
+            sessions.load();
+            // herdr unknown: it may be running.
+            QVERIFY(!sessions.dismiss("bugfix", card, true, &why));
+            sessions.setLive({{"web", "idle"}}, true);
+            QVERIFY(!sessions.dismiss("web", card, false, &why));
+            QVERIFY(sessions.dismiss("bugfix", card, true, &why));
+            QCOMPARE(sessions.closedAgents(), QSet<QString>({"bugfix"}));
+            QVERIFY(sessions.entries().isEmpty());  // nothing to resume
+        }
+        Sessions again(dir.filePath("closed.json"), "herdr", dir.path());
+        again.load();
+        QCOMPARE(again.dismissed().size(), 1);
+        QCOMPARE(again.dismissed()[0].headline, QString("h"));
+        QCOMPARE(again.closedAgents(), QSet<QString>({"bugfix"}));  // before herdr answers, too
+        again.setLive({}, true);
+        bool told = false;
+        QVERIFY(again.restore("bugfix", &told, &why));
+        QVERIFY(told);
+        QVERIFY(again.closedAgents().isEmpty());
+        QVERIFY(!again.restore("bugfix", &told, &why));
+
+        // Seen running: the entry goes, so a later stop shows the card again.
+        QVERIFY(again.dismiss("bugfix", card, false, &why));
+        again.setLive({{"bugfix", "working"}}, true);
+        QVERIFY(again.dismissed().isEmpty());
+        again.setLive({}, true);
+        QVERIFY(again.closedAgents().isEmpty());
+
+        // Master was told: its return is announced, once. A list that can't
+        // be rewritten is said, and the stale entry doesn't hide the card.
+        QSignalSpy returned(&again, &Sessions::dismissedReturned);
+        QSignalSpy notices(&again, &Sessions::notice);
+        QVERIFY(again.dismiss("bugfix", card, true, &why));
+        QFile saved(dir.filePath("dismissed.json"));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        const QByteArray stale = saved.readAll();
+        saved.close();
+        write(dir.filePath("dismissed.json"), "{broken");
+        again.setLive({{"bugfix", "idle"}}, true);
+        QCOMPARE(returned.size(), 1);
+        QCOMPARE(notices.size(), 1);
+        write(dir.filePath("dismissed.json"), stale);
+        again.setLive({}, true);  // stopped again before it could be saved
+        QVERIFY(again.closedAgents().isEmpty());
+        QCOMPARE(returned.size(), 1);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(saved.readAll()).array().size(), 0);
+        saved.close();
+
+        // A file that can't be read is never replaced.
+        write(dir.filePath("dismissed.json"), "{broken");
+        QVERIFY(!again.dismiss("bugfix", card, false, &why));
+        QVERIFY(why.contains("dismissed.json"));
+        QFile f(dir.filePath("dismissed.json"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("{broken"));
+    }
+
+    void dismissingTellsMasterOnlyAboutOpenQuestions()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("cards");
+        write(dir.filePath("cards/asking.json"), R"({"agent":"asking","questions":[{"id":"q1","text":"?"}]})");
+        write(dir.filePath("cards/quiet.json"), R"({"agent":"quiet"})");
+        write(dir.filePath("topology.json"), R"({"workspaces":[],"panes":[],"agents":[]})");
+        QLocalServer server;
+        QVERIFY(server.listen(dir.filePath("herdr.sock")));
+        BackendConfig config{dir.path(), "test-pane", fakeTopologyHerdr(dir.path()), dir.filePath("herdr.sock")};
+        config.claudeSessions = dir.filePath("claude-sessions");
+        config.claudeProjects = dir.filePath("projects");
+        Backend backend(config);
+        backend.start();
+        QTRY_VERIFY(backend.herdrAvailable());
+        QTRY_COMPARE(backend.cards()->rowCount(), 2);
+        QCOMPARE(backend.openQuestions("asking"), 1);
+        QVERIFY(!backend.dismissCard("master"));
+        QVERIFY(backend.dismissCard("asking"));
+        QVERIFY(backend.dismissCard("quiet"));
+        QCOMPARE(backend.cards()->rowCount(), 0);
+        QCOMPARE(backend.cards()->openTotal(), 0);
+        QCOMPARE(backend.dismissedCards().size(), 2);
+        QStringList sent;
+        for (const auto &line : lines(dir.filePath("outbox.jsonl")))
+            if (line.contains("message"))
+                sent << line["message"].toString();
+        QCOMPARE(sent, QStringList{"[dashboard] card=asking action=dismissed"});
+        QVERIFY(backend.restoreCard("asking"));
+        QCOMPARE(backend.cards()->rowCount(), 1);
+        QVERIFY(QFile::exists(dir.filePath("cards/quiet.json")));  // history stays
+    }
+
+    void projectsAreReadFromTheirFolders()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("zeta");
+        QDir(dir.path()).mkpath("alpha");
+        QDir(dir.path()).mkpath("broken");
+        QDir(dir.path()).mkpath("half");  // no project.json yet: not a project
+        write(dir.filePath("zeta/project.json"), QJsonDocument(QJsonObject{
+            {"name", "Zeta"}, {"order", 1},
+            {"plane", QJsonObject{{"key", "ZZ"}, {"url", "https://plane.example/zz"}}},
+            {"forgejo", QJsonObject{{"org", "z"}, {"url", "file:///etc"}}}}).toJson());
+        write(dir.filePath("alpha/project.json"), R"({"name":"Alpha","order":2,"master":"al-master"})");
+        write(dir.filePath("broken/project.json"), "{");
+        Projects projects(dir.path());
+        QSignalSpy notices(&projects, &Projects::notice);
+        QCOMPARE(projects.list().size(), 2);
+        const QVariantMap zeta = projects.list()[0].toMap();
+        QCOMPARE(zeta.value("id").toString(), QString("zeta"));
+        QCOMPARE(zeta.value("master").toString(), QString("master"));
+        QCOMPARE(zeta.value("links").toList().size(), 1);  // only http(s), and said
+        QCOMPARE(projects.list()[1].toMap().value("master").toString(), QString("al-master"));
+        QTRY_COMPARE(notices.size(), 2);
+        const QString said = notices[0][0].toString() + notices[1][0].toString();
+        QVERIFY(said.contains("broken") && said.contains("file:///etc"));
+        // A change on disk shows without a restart; the same problem isn't said again.
+        write(dir.filePath("half/project.json"), R"({"name":"Half","order":3})");
+        QTRY_COMPARE(projects.list().size(), 3);
+        QTest::qWait(50);
+        QCOMPARE(notices.size(), 2);
+        QVERIFY(Projects(QString()).list().isEmpty());
     }
 
     void sessionIdCapture()
@@ -3020,9 +3392,11 @@ private slots:
         QDir(app.path()).mkpath("herdr-master-dir");
         QCOMPARE(Opener::resolved({"herdr-master-dir"}, app.path()), QStringList({"herdr-master-dir"}));
         // The real layout: bin/build puts the helper beside build/herdr-master.
-        QVERIFY(QFileInfo(QCoreApplication::applicationDirPath() + "/../herdr-master-float").isExecutable());
-        QCOMPARE(Opener::resolved({"herdr-master-float"}, QCoreApplication::applicationDirPath() + "/..").first(),
-                 QCoreApplication::applicationDirPath() + "/../herdr-master-float");
+        const QString build = QStringLiteral(SRCDIR "/../build");
+        if (!QFileInfo(build + "/herdr-master").isExecutable())
+            QSKIP("the app isn't built in <repo>/build (bin/build): the layout check needs it");
+        QVERIFY(QFileInfo(build + "/herdr-master-float").isExecutable());
+        QCOMPARE(Opener::resolved({"herdr-master-float"}, build).first(), build + "/herdr-master-float");
     }
 
     void markdownViewerRendersAThemedPageOrFallsBackToGlow()
@@ -3039,7 +3413,7 @@ private slots:
         QDir(d).mkpath("stubs");
         QDir(d).mkpath("tools");
         QDir(d).mkpath("run");
-        QFile::copy(QDir(QCoreApplication::applicationDirPath()).filePath("../../bin/herdr-master-mdview"), d + "/app/herdr-master-mdview");
+        QFile::copy(QDir(QStringLiteral(SRCDIR "/..")).filePath("bin/herdr-master-mdview"), d + "/app/herdr-master-mdview");
         QFile::setPermissions(d + "/app/herdr-master-mdview", QFile::ReadOwner | QFile::ExeOwner);
         script(d + "/app/herdr-master-float", "echo \"float $*\" > " + d + "/float-args");
         script(d + "/stubs/glow", "true");
@@ -3133,7 +3507,7 @@ private slots:
         env.insert("PATH", d + ":" + env.value("PATH"));
         env.insert("XDG_RUNTIME_DIR", d);
         p.setProcessEnvironment(env);
-        p.start(QDir(QCoreApplication::applicationDirPath()).filePath("../../bin/herdr-master-float"),
+        p.start(QDir(QStringLiteral(SRCDIR "/..")).filePath("bin/herdr-master-float"),
                 {"echo", "glow", "-w", "{cols}", "/x/{cols} My Notes.md"});
         QVERIFY(p.waitForFinished(10000));
         QCOMPARE(p.exitCode(), 0);
@@ -3151,7 +3525,7 @@ private slots:
 
         // The viewer isn't installed: 127 with the reason, before any window.
         QFile::remove(d + "/window");
-        p.start(QDir(QCoreApplication::applicationDirPath()).filePath("../../bin/herdr-master-float"), {"no-such-viewer", "/x.md"});
+        p.start(QDir(QStringLiteral(SRCDIR "/..")).filePath("bin/herdr-master-float"), {"no-such-viewer", "/x.md"});
         QVERIFY(p.waitForFinished(10000));
         QCOMPARE(p.exitCode(), 127);
         QVERIFY(p.readAllStandardError().contains("no-such-viewer is not installed"));
@@ -3159,7 +3533,7 @@ private slots:
 
         // The terminal quits without a window: 1, and says so.
         script("wezterm", "exit 5");
-        p.start(QDir(QCoreApplication::applicationDirPath()).filePath("../../bin/herdr-master-float"), {"true"});
+        p.start(QDir(QStringLiteral(SRCDIR "/..")).filePath("bin/herdr-master-float"), {"true"});
         QVERIFY(p.waitForFinished(10000));
         QCOMPARE(p.exitCode(), 1);
         QVERIFY(p.readAllStandardError().contains("quit before showing a window (exit 5)"));
@@ -3176,7 +3550,7 @@ private slots:
         }
         env.insert("PATH", d + ":" + d + "/tools");
         p.setProcessEnvironment(env);
-        p.start(QDir(QCoreApplication::applicationDirPath()).filePath("../../bin/herdr-master-float"), {"true"});
+        p.start(QDir(QStringLiteral(SRCDIR "/..")).filePath("bin/herdr-master-float"), {"true"});
         QVERIFY(p.waitForFinished(10000));
         QCOMPARE(p.exitCode(), 127);
     }
@@ -7552,6 +7926,10 @@ json.dump({'last_date': '2026-12-08', 'manual': {'requested_at': '2026-12-08T09:
             QJsonObject{{"id", "n1"}, {"text", "Unnamed?"}}}}}).toJson());
         write(r + "/cards/fake.json", QJsonDocument(QJsonObject{{"agent", "master"}, {"questions", QJsonArray{
             QJsonObject{{"id", "m1"}, {"text", "Impostor?"}}}}}).toJson());
+        // A dismissed card (its agent isn't running) is left out too.
+        write(r + "/cards/shelved.json", QJsonDocument(QJsonObject{{"agent", "shelved"}, {"questions", QJsonArray{
+            QJsonObject{{"id", "s1"}, {"text", "Shelved?"}}}}}).toJson());
+        write(r + "/dismissed.json", R"([{"agent":"shelved"}])");
         write(r + "/reminders/app.json", QJsonDocument(QJsonObject{{"at", t0.toString(Qt::ISODate)},
             {"deciding", QJsonArray{"tech:T-0001"}}, {"reopened", QJsonArray{QJsonArray{"web", "q4"}}}}).toJson());
         QByteArray rl;
@@ -7981,6 +8359,1047 @@ json.dump({'last_date': '2026-12-08', 'manual': {'requested_at': '2026-12-08T09:
         QVERIFY2(notice.contains("B0?") && !notice.contains("B1?") && !notice.contains("B2?"), qPrintable(notice));
         QVERIFY2(notice.contains("B0?") && notice.contains("(+2 more blockers)"), qPrintable(notice));  // its others, said
         QVERIFY2(notice.contains("1 more in the top 2, 9 later"), qPrintable(QString(notice).replace(QChar(10), " / ")));
+    }
+
+    // ---- HQ plugin ----
+
+    static void hqSettings(const QString &dir, const QString &url, bool enabled = true) {
+        write(dir + "/settings.json",
+              QJsonDocument(QJsonObject{{"hq", QJsonObject{{"enabled", enabled}, {"url", url}}}}).toJson());
+    }
+    static QString hqCards(const QString &dir) {
+        QDir(dir).mkpath("cards");
+        write(dir + "/cards/alpha.json",
+              card("alpha", "needs_you", "2026-01-01T10:00:00+01:00", R"([
+                {"id":"q1","text":"?","kind":"single","options":[{"id":"y","label":"Y"},{"id":"n","label":"N"}]},
+                {"id":"q2","text":"?","kind":"single","type":"decision","options":[{"id":"y","label":"Y"}]},
+                {"id":"q3","text":"?","kind":"text","options":[]}])"));
+        return dir;
+    }
+
+    void hqIsOffByDefault()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        // A good token file is there, and still nothing reads it or calls HQ.
+        BackendConfig config{dir.path(), "test-pane", fakeSessionHerdr(dir.path()), dir.filePath("no.sock"),
+                             "wl-paste", dir.filePath("sessions")};
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.sessions()->setPollInterval(20);
+        backend.sessions()->setKeyDelay(10);
+        backend.start();
+        QCOMPARE(backend.cards()->rowCount(), 1);
+        QCOMPARE(backend.hq()->state(), QString("off"));
+        QVERIFY(!backend.hq()->enabled());
+        QVERIFY(backend.hq()->idle());  // no network manager, no active timer
+
+        // The picker's draft is ignored: no type on the line while it is off.
+        backend.setDraft("alpha/q1#sel", "y");
+        backend.setDraft("alpha/q1#type", "policy");
+        backend.setDraft("alpha/q3", "free text");
+        QVERIFY(backend.submitCard("alpha"));
+        QSignalSpy closed(backend.sessions(), &Sessions::closed);
+        QVERIFY(backend.closeAgent("alpha"));
+        QTRY_COMPARE(closed.size(), 1);
+        backend.setNotifications(false);  // settings.json is written without "hq"
+        QTest::qWait(300);
+
+        QCOMPARE(hq.connections, 0);
+        QVERIFY(hq.requests.isEmpty());
+        QVERIFY(backend.hq()->idle());
+        QCOMPARE(backend.hq()->state(), QString("off"));
+        QFile out(dir.filePath("outbox.jsonl"));
+        QVERIFY(out.open(QIODevice::ReadOnly));
+        const QByteArray raw = out.readAll();
+        QVERIFY(!raw.contains("\"type\""));
+        QVERIFY(!raw.contains("hq"));
+        QFile settings(dir.filePath("settings.json"));
+        QVERIFY(settings.open(QIODevice::ReadOnly));
+        QVERIFY(!settings.readAll().contains("hq"));
+        // Master got the answer as before.
+        QTRY_VERIFY(std::any_of(callLines(dir.path()).cbegin(), callLines(dir.path()).cend(), [](const QString &c) {
+            return c.startsWith("agent|prompt|test-pane|[dashboard] card=alpha q=q1 answer=y");
+        }));
+    }
+
+    void hqMirrorsAnAppendedBatchAndMasterStaysUnchanged()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        hqSettings(dir.path(), hq.url());
+        BackendConfig config{dir.path(), "test-pane", fakeHerdr(dir.path()), dir.filePath("no.sock")};
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.start();
+        QTRY_COMPARE(backend.hq()->state(), QString("online"));
+        QVERIFY(backend.hq()->enabled());
+        // The badge: the status reply fills it (section 4, 8).
+        QCOMPARE(backend.hq()->badge().value("review_waiting").toInt(), 2);
+        QCOMPARE(backend.hq()->badge().value("answers_waiting").toInt(), 1);
+
+        backend.setDraft("alpha/q1#sel", "y");
+        backend.setDraft("alpha/q1#type", "policy");
+        backend.setDraft("alpha/q1", "also row 12");
+        backend.setDraft("alpha/q2#sel", "y");           // no picker: the card's type
+        backend.setDraft("alpha/q3", "free");
+        backend.setDraft("alpha/q3#type", "event");      // explicit "no type"
+        QVERIFY(backend.submitCard("alpha"));
+
+        QTRY_VERIFY(!hq.posts().isEmpty());
+        const FakeHq::Request post = hq.posts().first();
+        QCOMPARE(post.path, QByteArray("/plugin/v1/answers"));
+        QCOMPARE(post.auth, QByteArray("Bearer ") + kHqSecret);
+        QCOMPARE(post.contentType, QByteArray("application/json"));
+        const auto written = lines(dir.filePath("outbox.jsonl"));
+        QVERIFY(!written.isEmpty());
+        const QJsonObject sent = QJsonDocument::fromJson(post.body).object();
+        QCOMPARE(sent["outbox_id"].toString(), written[0]["id"].toString());
+        QCOMPARE(sent["at"].toString(), written[0]["at"].toString());
+        QCOMPARE(sent["card"].toString(), QString("alpha"));
+        const QJsonArray answers = sent["answers"].toArray();
+        QCOMPARE(answers.size(), 3);
+        QCOMPARE(answers[0].toObject(),
+                 (QJsonObject{{"q", "q1"}, {"answer", QJsonArray{"y"}}, {"text", "also row 12"}, {"type", "policy"}}));
+        QCOMPARE(answers[1].toObject(), (QJsonObject{{"q", "q2"}, {"answer", QJsonArray{"y"}}, {"type", "decision"}}));
+        QCOMPARE(answers[2].toObject(), (QJsonObject{{"q", "q3"}, {"answer", QJsonArray()}, {"text", "free"}}));
+        QVERIFY(!sent.contains("images"));
+        // The type is in the outbox line (so HQ can read it back), not in master's message.
+        QCOMPARE(written[0]["answers"].toArray()[0].toObject()["type"].toString(), QString("policy"));
+        QVERIFY(!written[0]["message"].toString().contains("type"));
+        QTRY_VERIFY(!callLines(dir.path()).isEmpty());
+        const QString call = callLines(dir.path()).first();
+        QVERIFY2(call.startsWith("agent|prompt|test-pane|[dashboard] card=alpha q=q1 answer=y"), qPrintable(call));
+        QVERIFY(!call.contains("type") && !call.contains("policy"));
+        // A badge refresh follows a good post.
+        QTRY_VERIFY(std::any_of(hq.requests.cbegin() + 1, hq.requests.cend(),
+                                [](const FakeHq::Request &r) { return r.path == "/plugin/v1/status"; }));
+    }
+
+    void hqTypeInTheOutboxLineAndOldLinesStillLoad()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("outbox.jsonl");
+        write(path,
+              R"({"id":"a","at":"t","card":"c","target":"m","q":null,"answer":[],"text":"","answers":[{"q":"q1","answer":["y"],"text":""}],"images":[],"message":"m1","delivered":true,"error":null})"
+              "\n"
+              R"({"id":"b","at":"t","card":"c","target":"m","q":"q9","answer":["n"],"text":"v1 note","images":[],"message":"m2","delivered":true,"error":null})"
+              "\n"
+              R"({"id":"c","at":"t","card":"c","target":"m","answers":[{"q":"q1","answer":[],"text":"x","type":"policy","future":1}],"images":[],"message":"m3","delivered":true})"
+              "\n");
+        Outbox outbox(path, "/bin/true", "m");
+        QSignalSpy appended(&outbox, &Outbox::appended);
+        outbox.load();
+        QVERIFY(appended.isEmpty());  // replay at load is not mirrored
+        QCOMPARE(outbox.entries().size(), 3);
+        QCOMPARE(outbox.entries()[0].answers[0].type, QString());
+        QCOMPARE(outbox.entries()[1].answers[0].question, QString("q9"));
+        QCOMPARE(outbox.entries()[2].answers[0].type, QString("policy"));
+        OutboxEntry e;
+        e.card = "c";
+        e.message = "x";
+        e.answers << Protocol::Answer{"q1", {"y"}, "", {}, "decision"} << Protocol::Answer{"q2", {"n"}, "", {}, ""};
+        QVERIFY(!outbox.enqueue(e).isEmpty());
+        QCOMPARE(appended.size(), 1);
+        const auto written = lines(path);
+        const QJsonArray a = written.last()["answers"].toArray();
+        QCOMPARE(a[0].toObject()["type"].toString(), QString("decision"));
+        QVERIFY(!a[1].toObject().contains("type"));  // only when non-empty
+    }
+
+    void hqEventsFromTheApp()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        QDir(dir.path()).mkpath("cards");
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        hqSettings(dir.path(), hq.url());
+        write(dir.filePath("status"), "working");
+        BackendConfig config{dir.path(), "test-pane", fakeSessionHerdr(dir.path()), dir.filePath("no.sock"),
+                             "wl-paste", dir.filePath("sessions")};
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.sessions()->setPollInterval(20);
+        backend.sessions()->setKeyDelay(10);
+        backend.start();
+        QTRY_COMPARE(backend.hq()->state(), QString("online"));
+
+        auto events = [&] {
+            QList<QJsonObject> out;
+            for (const auto &r : hq.posts())
+                if (r.path == "/plugin/v1/events")
+                    out << QJsonDocument::fromJson(r.body).object();
+            return out;
+        };
+        QVERIFY(backend.closeAgent("alpha"));
+        QTRY_COMPARE(events().size(), 1);
+        QCOMPARE(events()[0]["kind"].toString(), QString("closed"));
+        QCOMPARE(events()[0]["card"].toString(), QString("alpha"));
+        QCOMPARE(events()[0]["session_id"].toString(), QString("sid-1"));
+        QVERIFY(!events()[0].contains("workspace"));  // empty fields are left out
+        QVERIFY(!events()[0]["at"].toString().isEmpty());
+        // The event is in memory only: the outbox line is today's.
+        for (const auto &line : lines(dir.filePath("outbox.jsonl")))
+            QVERIFY(!line.contains("hqEvent") && !line.contains("session_id"));
+
+        emit backend.workspaces()->started("beta", "w7", "sess-9", "t", "l");
+        emit backend.workspaces()->started("gamma", "w8", "", "t", "l");
+        QTRY_COMPARE(events().size(), 3);
+        QCOMPARE(events()[1]["kind"].toString(), QString("resumed"));
+        QCOMPARE(events()[1]["session_id"].toString(), QString("sess-9"));
+        QCOMPARE(events()[1]["workspace"].toString(), QString("w7"));
+        QCOMPARE(events()[2]["kind"].toString(), QString("started"));
+        QVERIFY(!events()[2].contains("session_id"));
+        QCOMPARE(events()[2]["workspace"].toString(), QString("w8"));
+
+    }
+
+    void hqDismissAndRestoreAreMirroredWhereMasterIsTold()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("cards");
+        write(dir.filePath("cards/asking.json"), R"({"agent":"asking","questions":[{"id":"q1","text":"?"}]})");
+        write(dir.filePath("topology.json"), R"({"workspaces":[],"panes":[],"agents":[]})");
+        QLocalServer server;
+        QVERIFY(server.listen(dir.filePath("herdr.sock")));
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        hqSettings(dir.path(), hq.url());
+        BackendConfig config{dir.path(), "test-pane", fakeTopologyHerdr(dir.path()), dir.filePath("herdr.sock")};
+        config.claudeSessions = dir.filePath("claude-sessions");
+        config.claudeProjects = dir.filePath("projects");
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.start();
+        QTRY_VERIFY(backend.herdrAvailable());
+        QTRY_COMPARE(backend.hq()->state(), QString("online"));
+        QTRY_COMPARE(backend.cards()->rowCount(), 1);
+        auto events = [&] {
+            QStringList out;
+            for (const auto &r : hq.posts())
+                if (r.path == "/plugin/v1/events")
+                    out << QJsonDocument::fromJson(r.body).object()["kind"].toString();
+            return out;
+        };
+        QVERIFY(backend.dismissCard("asking"));
+        QTRY_COMPARE(events(), QStringList{"dismissed"});
+        QVERIFY(backend.restoreCard("asking"));
+        QTRY_COMPARE(events(), (QStringList{"dismissed", "restored"}));
+    }
+
+    void hqDownKeepsEverythingWorkingAndQueuesInOrder()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        const QString url = hq.url();
+        const quint16 port = hq.port();
+        hq.stop();  // HQ is down from the start
+        hqSettings(dir.path(), url);
+        BackendConfig config{dir.path(), "test-pane", fakeHerdr(dir.path()), dir.filePath("no.sock")};
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.hq()->setIntervals(100, 3600000);
+        backend.start();
+        QTRY_COMPARE(backend.hq()->state(), QString("offline"));
+        QVERIFY(!backend.hq()->lastError().isEmpty());
+        QVERIFY(backend.hq()->enabled());
+
+        // Master gets every answer as today.
+        backend.setDraft("alpha/q1#sel", "y");
+        QVERIFY(backend.submitCard("alpha"));
+        backend.reopen("alpha", "q1");
+        backend.setDraft("alpha/q1#sel", "n");
+        QVERIFY(backend.submitCard("alpha"));
+        QTRY_COMPARE(callLines(dir.path()).size(), 2);
+        QTRY_COMPARE(backend.hq()->pending(), 2);
+
+        // HQ comes back: the queue goes out in order, one at a time.
+        QVERIFY(hq.listen(port));
+        QTRY_COMPARE(backend.hq()->pending(), 0);
+        QCOMPARE(backend.hq()->state(), QString("online"));
+        const auto posts = hq.posts();
+        QCOMPARE(posts.size(), 2);
+        QCOMPARE(QJsonDocument::fromJson(posts[0].body).object()["answers"].toArray()[0].toObject()["answer"].toArray(),
+                 QJsonArray{"y"});
+        QCOMPARE(QJsonDocument::fromJson(posts[1].body).object()["answers"].toArray()[0].toObject()["answer"].toArray(),
+                 QJsonArray{"n"});
+    }
+
+    void hqQueueNeverGrowsPastTwoHundred()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        const QString url = hq.url();
+        hq.stop();
+        hqSettings(dir.path(), url);
+        BackendConfig config{dir.path(), "test-pane", "/bin/false", dir.filePath("no.sock")};
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.hq()->setIntervals(3600000, 3600000);
+        backend.start();
+        QTRY_COMPARE(backend.hq()->state(), QString("offline"));
+        OutboxEntry general;  // a message HQ has no use for is not queued
+        general.text = "x";
+        general.message = "x";
+        backend.hq()->mirror(general);
+        QCOMPARE(backend.hq()->pending(), 0);
+        for (int i = 0; i < 230; ++i) {
+            OutboxEntry e;
+            e.card = "alpha";
+            e.message = "m";
+            e.answers << Protocol::Answer{"q1", {"y"}, QString::number(i), {}, ""};
+            backend.hq()->mirror(e);
+        }
+        QCOMPARE(backend.hq()->pending(), HqClient::kMaxQueue);
+    }
+
+    void hqAnswersEachStatusAsTheSpecSays()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        hqSettings(dir.path(), hq.url());
+        BackendConfig config{dir.path(), "test-pane", fakeHerdr(dir.path()), dir.filePath("no.sock")};
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.hq()->setIntervals(100, 600);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &t) { notices << t; });
+        g_logLines.clear();
+        g_previousHandler = qInstallMessageHandler(captureLog);
+        backend.start();
+        QTRY_COMPARE(backend.hq()->state(), QString("online"));
+
+        int status = 200;
+        QByteArray body = R"({"ok":true})";
+        bool statusFollows = false;  // while HQ is "broken", its status route is too
+        hq.handler = [&](const FakeHq::Request &r) {
+            if (r.path == "/plugin/v1/status" && !statusFollows)
+                return qMakePair(200, QByteArray(R"({"ok":true,"badge":{"online":true}})"));
+            return qMakePair(status, body);
+        };
+        auto post = [&](const QString &text) {
+            OutboxEntry e;
+            e.card = "alpha";
+            e.answers << Protocol::Answer{"q1", {"y"}, text, {}, ""};
+            backend.hq()->mirror(e);
+        };
+        auto postsNow = [&] { return hq.posts().size(); };
+
+        // 400: dropped, never retried, one warning line, shown as the last error.
+        status = 400;
+        body = R"({"ok":false,"error":"answers[0].q is required"})";
+        int before = postsNow();
+        post("a");
+        QTRY_COMPARE(postsNow(), before + 1);
+        QTRY_VERIFY(backend.hq()->lastError().contains("answers[0].q is required"));
+        QCOMPARE(backend.hq()->pending(), 0);
+        QTest::qWait(350);
+        QCOMPARE(postsNow(), before + 1);
+        QVERIFY(std::any_of(g_logLines.cbegin(), g_logLines.cend(), [](const QString &l) { return l.contains("400") && l.contains("/plugin/v1/answers"); }));
+        post("a2");
+        QTRY_COMPARE(postsNow(), before + 2);
+        QTRY_COMPARE(backend.hq()->pending(), 0);
+        QCOMPARE(std::count_if(notices.cbegin(), notices.cend(), [](const QString &n) { return n.contains("400"); }), 1);  // one per state
+
+        // 404 and 409: dropped.
+        for (int s : {404, 409}) {
+            status = s;
+            body = "{}";
+            before = postsNow();
+            post("b");
+            QTRY_COMPARE(postsNow(), before + 1);
+            QTRY_COMPARE(backend.hq()->pending(), 0);
+        }
+
+        // 5xx and a reply that isn't JSON: offline, queued.
+        statusFollows = true;
+        status = 503;
+        before = postsNow();
+        post("c");
+        QTRY_COMPARE(backend.hq()->state(), QString("offline"));
+        QCOMPARE(backend.hq()->pending(), 1);
+        status = 200;
+        body = "not json";
+        QTRY_VERIFY(postsNow() >= before + 2);  // retried on the tick, still refused as a server fault
+        QCOMPARE(backend.hq()->state(), QString("offline"));
+        QCOMPARE(backend.hq()->pending(), 1);
+        body = R"({"ok":true})";
+        statusFollows = false;
+        QTRY_COMPARE(backend.hq()->pending(), 0);
+        QTRY_COMPARE(backend.hq()->state(), QString("online"));
+
+        // 429: posting pauses (here for 600 ms), the post is kept, then it goes.
+        status = 429;
+        before = postsNow();
+        post("d");
+        QTRY_COMPARE(postsNow(), before + 1);
+        QTest::qWait(300);
+        QCOMPARE(postsNow(), before + 1);  // paused: no retry on the ticks
+        QCOMPARE(backend.hq()->pending(), 1);
+        status = 200;
+        QTRY_COMPARE(backend.hq()->pending(), 0);
+
+        // 401 and 403: refused, paused until the user enables it again.
+        for (int s : {401, 403}) {
+            status = s;
+            before = postsNow();
+            post("e");
+            QTRY_COMPARE(backend.hq()->state(), QString("refused"));
+            QVERIFY(!backend.hq()->enabled());
+            const int total = hq.requests.size();
+            QTest::qWait(350);
+            QCOMPARE(hq.requests.size(), total);  // no posting, no polling
+            QCOMPARE(std::count_if(notices.cbegin(), notices.cend(), [](const QString &n) { return n.contains("refused"); }),
+                     s == 401 ? 1 : 2);
+            status = 200;
+            backend.setHq(true, hq.url());  // the user turns it on again: the token is read again
+            QTRY_COMPARE(backend.hq()->state(), QString("online"));
+        }
+
+        qInstallMessageHandler(g_previousHandler);
+        // No secret anywhere: not in a log line, not in a notice, not in the settings, not in the state.
+        for (const auto &l : g_logLines)
+            QVERIFY(!l.contains(kHqSecret));
+        for (const auto &n : notices)
+            QVERIFY(!n.contains(kHqSecret));
+        QVERIFY(!backend.hq()->lastError().contains(kHqSecret));
+        for (const char *file : {"settings.json", "outbox.jsonl", "dashboard-drafts.json"}) {
+            QFile f(dir.filePath(file));
+            if (f.open(QIODevice::ReadOnly))
+                QVERIFY(!f.readAll().contains(kHqSecret));
+        }
+        QVERIFY(!QString(QJsonDocument::fromVariant(backend.hq()->badge()).toJson()).contains(kHqSecret));
+    }
+
+    void hqRefusesBeforeAnyRequest()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        FakeHq hq;
+        QVERIFY(hq.listen());
+        QStringList notices;
+        g_logLines.clear();
+        g_previousHandler = qInstallMessageHandler(captureLog);
+        auto attempt = [&](const QString &settingsUrl, const QString &tokenPath, const QString &expectState) {
+            QTemporaryDir state;
+            hqSettings(state.path(), settingsUrl);
+            BackendConfig config{state.path(), "test-pane", "/bin/false", state.filePath("no.sock")};
+            config.hqTokenFile = tokenPath;
+            Backend backend(config);
+            QStringList got;
+            connect(&backend, &Backend::notice, this, [&](const QString &t) { got << t; });
+            backend.start();
+            QTest::qWait(100);
+            QCOMPARE(backend.hq()->state(), expectState);
+            QVERIFY(!backend.hq()->enabled());
+            QVERIFY(!backend.hq()->lastError().isEmpty());
+            QVERIFY(!backend.hq()->lastError().contains(kHqSecret));
+            QCOMPARE(got.size(), 1);
+            QVERIFY(!got[0].contains(kHqSecret));
+            notices << got;
+        };
+        const QString good = hqTokenFile(dir.path());
+        // The URL: only loopback.
+        for (const QString &bad : {"http://example.com:7171", "https://127.0.0.1:7171", "http://127.0.0.1:1@example.com",
+                                   "http://127.0.0.1", "http://127.0.0.1:7171/", "http://127.0.0.1:7171\n",
+                                   "http://[::2]:7171", "http://127.0.0.1:99999", "http://localhost.evil.com:7171"})
+            attempt(bad, good, "off");
+        // The token file.
+        const QString link = dir.filePath("link");
+        QVERIFY(QFile::link(good, link));
+        attempt(hq.url(), link, "refused");
+        attempt(hq.url(), hqTokenFile(dir.path(), QByteArray("Authorization: Bearer ") + kHqSecret + "\n",
+                                      QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::ReadOther), "refused");
+        attempt(hq.url(), hqTokenFile(dir.path(), QByteArray("Authorization: Bearer ") + kHqSecret + "\nsecond\n"), "refused");
+        attempt(hq.url(), hqTokenFile(dir.path(), QByteArray(kHqSecret) + "\n"), "refused");
+        attempt(hq.url(), hqTokenFile(dir.path(), QByteArray("Authorization: Bearer \n")), "refused");
+        attempt(hq.url(), dir.filePath("missing"), "refused");
+        attempt(hq.url(), dir.path(), "refused");  // not a regular file
+        // Another owner (the rule itself: the uid is passed in).
+        QByteArray header;
+        QString why;
+        QVERIFY(!HqClient::readTokenFile(hqTokenFile(dir.path()), ::geteuid() + 1, &header, &why));
+        QVERIFY(why.contains("owned"));
+        QVERIFY(HqClient::readTokenFile(hqTokenFile(dir.path()), ::geteuid(), &header, &why));
+        QCOMPARE(header, QByteArray("Bearer ") + kHqSecret);
+        QVERIFY(HqClient::readTokenFile(hqTokenFile(dir.path(), QByteArray("Authorization: Bearer abc"), QFile::ReadOwner), ::geteuid(), &header, &why));  // mode 400, no newline
+        qInstallMessageHandler(g_previousHandler);
+
+        QCOMPARE(hq.connections, 0);
+        for (const auto &l : g_logLines)
+            QVERIFY(!l.contains(kHqSecret));
+    }
+
+    void hqBadgeAmberOnAFailingFeedAndTurnsOff()
+    {
+        QTemporaryDir dir;
+        hqCards(dir.path());
+        FakeHq hq;
+        hq.handler = [](const FakeHq::Request &) {
+            return qMakePair(200, QByteArray(R"({"ok":true,"badge":{"online":true,"version":"2","review_waiting":0,)"
+                                             R"("answers_waiting":0,"feeds_failing":["gitlab"],"feeds_warnings":["gitlab: token expires on 2027-01-01"]}})"));
+        };
+        QVERIFY(hq.listen());
+        hqSettings(dir.path(), hq.url());
+        BackendConfig config{dir.path(), "test-pane", "/bin/false", dir.filePath("no.sock")};
+        config.hqTokenFile = hqTokenFile(dir.path());
+        Backend backend(config);
+        backend.start();
+        QTRY_COMPARE(backend.hq()->state(), QString("online"));
+        QCOMPARE(backend.hq()->badge().value("feeds_failing").toStringList(), QStringList{"gitlab"});
+        QCOMPARE(backend.hq()->badge().value("feeds_warnings").toStringList().size(), 1);
+
+        // Unticking: nothing more is sent, settings.json says so, the token is not in it.
+        const int before = hq.requests.size();
+        backend.setHq(false, hq.url());
+        QCOMPARE(backend.hq()->state(), QString("off"));
+        QVERIFY(backend.hq()->badge().isEmpty());
+        QTest::qWait(300);
+        QCOMPARE(hq.requests.size(), before);
+        QFile f(dir.filePath("settings.json"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonObject saved = QJsonDocument::fromJson(f.readAll()).object();
+        QCOMPARE(saved["hq"].toObject()["enabled"].toBool(), false);
+        QVERIFY(!QJsonDocument(saved).toJson().contains(kHqSecret));
+    }
+
+    // ---- review 2026-12-22: M1, M4, M7 ----
+
+    void hqMenuEntryOnlyShowsWhenConfigured()  // M1
+    {
+        QTemporaryDir plain;
+        {
+            Backend backend(BackendConfig{plain.path(), "test-pane", fakeHerdr(plain.path()), plain.filePath("no.sock")});
+            backend.start();
+            QCOMPARE(backend.property("hqAvailable").toBool(), false);
+        }
+        QTemporaryDir set;
+        hqSettings(set.path(), "http://127.0.0.1:1", false);  // "hq" is in settings.json, still off
+        Backend backend(BackendConfig{set.path(), "test-pane", fakeHerdr(set.path()), set.filePath("no.sock")});
+        backend.start();
+        QCOMPARE(backend.property("hqAvailable").toBool(), true);
+        QCOMPARE(backend.hq()->state(), QString("off"));
+    }
+
+    void outboxRepairsAPartlyWrittenLineBeforeAppending()  // M4
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("outbox.jsonl");
+        {
+            Outbox first(path, fakeHerdr(dir.path()), "test-pane");
+            first.load();
+            OutboxEntry a;
+            a.card = "gpu";
+            a.message = "[dashboard] card=gpu action=one";
+            QVERIFY(!first.enqueue(a).isEmpty());
+        }
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Append));
+        f.write("{\"id\":\"cut\",\"at\":\"2026-01");  // the disk filled up here: no newline
+        f.close();
+
+        Outbox second(path, fakeHerdr(dir.path()), "test-pane");
+        QSignalSpy problems(&second, SIGNAL(problem(QString)));
+        second.load();
+        QCOMPARE(problems.size(), 1);  // the unreadable line is reported, not skipped silently
+        OutboxEntry b;
+        b.card = "gpu";
+        b.message = "[dashboard] card=gpu action=two";
+        QVERIFY(!second.enqueue(b).isEmpty());
+
+        Outbox third(path, fakeHerdr(dir.path()), "test-pane");
+        third.load();
+        QStringList messages;
+        for (const auto &e : third.entries())
+            messages << e.message;
+        QCOMPARE(messages, QStringList({"[dashboard] card=gpu action=one", "[dashboard] card=gpu action=two"}));
+    }
+
+    void aReusedQuestionIdIsNotAnsweredAlready()  // M7
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("cards");
+        const auto q1 = R"([{"id":"q1","text":"old?","kind":"single","options":[{"id":"y","label":"Y"}]}])";
+        write(dir.filePath("cards/alpha.json"), card("alpha", "needs_you", "2026-01-01T10:00:00+01:00", q1));
+        Backend backend(BackendConfig{dir.path(), "test-pane", fakeHerdr(dir.path()), dir.filePath("no.sock")});
+        backend.start();
+        backend.setDraft("alpha/q1#sel", "y");
+        QVERIFY(backend.submitCard("alpha"));
+        QVERIFY(!backend.questionState("alpha", "q1").isEmpty());  // sent, waiting for master
+        QCOMPARE(backend.cards()->openTotal(), 0);
+
+        // Master rewrites the card without it, then asks a new question under the same id.
+        write(dir.filePath("cards/alpha.json"), card("alpha", "working", "2026-01-01T10:05:00+01:00", "[]"));
+        QTRY_COMPARE(backend.cards()->card("alpha").value("state").toString(), QString("working"));
+        write(dir.filePath("cards/alpha.json"),
+              card("alpha", "needs_you", "2026-01-01T10:10:00+01:00",
+                   R"([{"id":"q1","text":"new?","kind":"single","options":[{"id":"y","label":"Y"}]}])"));
+        QTRY_COMPARE(backend.cards()->openTotal(), 1);
+        QCOMPARE(backend.questionState("alpha", "q1"), QString());
+        // The new question can be answered, and then it is answered again.
+        backend.setDraft("alpha/q1#sel", "y");
+        QVERIFY(backend.submitCard("alpha"));
+        QVERIFY(!backend.questionState("alpha", "q1").isEmpty());
+    }
+
+    // ---- review 2026-12-22: M5, M6, L1, L3, L5, L6, L7, L8 ----
+
+    void aCorruptClosedListIsKeptAndNotSavedOver()  // M5
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("closed.json");
+        const QByteArray broken = "[{\"agent\":\"alpha\",\"session_id\":\"sid-1\"},{\"agent\":\"be";
+        write(path, broken);
+        Sessions sessions(path, "herdr", dir.path());
+        QSignalSpy notices(&sessions, &Sessions::notice);
+        sessions.load();
+        QTRY_COMPARE(notices.size(), 1);
+        QVERIFY(notices[0][0].toString().contains("closed.json"));
+        QVERIFY(QFileInfo::exists(path + ".bad"));
+        QVERIFY(!sessions.save());  // the list isn't known: closing must not write over it
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), broken);
+    }
+
+    void draftsSayWhenTheyCantBeReadOrSaved()  // M6
+    {
+        QTemporaryDir dir;
+        write(dir.filePath("dashboard-drafts.json"), "{\"alpha/q1\": \"half typ");
+        Backend backend(BackendConfig{dir.path(), "test-pane", fakeHerdr(dir.path()), dir.filePath("no.sock")});
+        QSignalSpy notices(&backend, &Backend::notice);
+        backend.start();
+        QTRY_VERIFY(std::any_of(notices.cbegin(), notices.cend(),
+                                [](const QList<QVariant> &n) { return n[0].toString().contains("drafts"); }));
+        QVERIFY(QFileInfo::exists(dir.filePath("dashboard-drafts.json.bad")));
+
+        // The file can't be written: said, not lost quietly.
+        QFile::remove(dir.filePath("dashboard-drafts.json"));
+        QVERIFY(QDir(dir.path()).mkdir("dashboard-drafts.json"));
+        notices.clear();
+        backend.setDraft("alpha/q1", "typed");
+        QTRY_VERIFY(std::any_of(notices.cbegin(), notices.cend(),
+                                [](const QList<QVariant> &n) { return n[0].toString().contains("draft"); }));
+    }
+
+    void locksStillExpireWhenTheFileTurnsBad()  // L1
+    {
+        QTemporaryDir dir;
+        const QString f = dir.path() + "/locks.json";
+        Locks locks(f);
+        const QDateTime now = QDateTime::currentDateTime();
+        write(f, QString(R"([{"id":"q","what":"quick","until":"%1"}])").arg(now.addMSecs(1500).toString(Qt::ISODateWithMs)).toUtf8());
+        QTRY_COMPARE(locks.locks().size(), 1);
+        write(f, "not json");
+        QTRY_VERIFY(locks.error().contains("isn't valid JSON"));
+        QTRY_VERIFY_WITH_TIMEOUT(locks.locks().first().toMap()["expired"].toBool(), 4000);
+    }
+
+    void herdrLinkKeepsTheRealErrorWhenItStopsASnapshot()  // L3
+    {
+        QTemporaryDir dir;
+        const QString program = dir.filePath("herdr");
+        write(program, "#!/bin/sh\nsleep 5\n");
+        QFile::setPermissions(program, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QLocalServer server;
+        QVERIFY(server.listen(dir.filePath("herdr.sock")));
+        HerdrLink link(dir.filePath("herdr.sock"), program);
+        link.start();
+        QTRY_VERIFY(server.hasPendingConnections());
+        QLocalSocket *peer = server.nextPendingConnection();
+        QTest::qWait(200);  // the snapshot's "pane list" is running
+        peer->abort();
+        QTRY_VERIFY(!link.error().isEmpty());
+        const QString first = link.error();
+        QTest::qWait(300);
+        QCOMPARE(link.error(), first);
+        QVERIFY(!link.error().contains("list failed"));
+    }
+
+    void anUnansweredAgentGetIsNotAnExit()  // L5
+    {
+        QTemporaryDir dir;
+        Sessions sessions(dir.filePath("closed.json"), fakeSessionHerdr(dir.path()), dir.filePath("sessions"));
+        sessions.setPollInterval(20);
+        sessions.setExitTimeout(800);
+        write(dir.filePath("stubborn"), "");  // Claude is still shutting down
+        QSignalSpy closed(&sessions, &Sessions::closed);
+        QSignalSpy closeFailed(&sessions, &Sessions::closeFailed);
+        QVERIFY(sessions.close("alpha", {}));
+        QTRY_VERIFY(callLines(dir.path()).contains("agent|prompt|alpha|/exit"));
+        write(dir.filePath("getdown"), "");  // herdr stops answering "agent get" for a moment
+        QTRY_VERIFY_WITH_TIMEOUT(closeFailed.size() == 1 || closed.size() == 1, 5000);
+        QCOMPARE(closed.size(), 0);  // never taken for gone: the pane wasn't closed under it
+        QVERIFY(!callLines(dir.path()).join('\n').contains("pane|close"));
+    }
+
+    void aDeletedCardDoesNotComeBackFromAnOldCopy()  // L6
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("cards");
+        const QString beta = dir.filePath("cards/beta.json");
+        write(beta, card("beta", "needs_you", "2026-01-01T10:00:00+01:00",
+                         R"([{"id":"q1","text":"old?","kind":"text","options":[]}])"));
+        CardModel model(dir.filePath("cards"));
+        QCOMPARE(model.rowCount(), 1);
+        QFile::remove(beta);
+        model.reload();
+        QCOMPARE(model.rowCount(), 0);
+        write(beta, "{ broken");
+        model.reload();
+        QCOMPARE(model.rowCount(), 0);  // not the old card and its old question
+        QVERIFY(model.error().contains("beta.json"));
+    }
+
+    void aCardMustBeInItsAgentsFile()  // L7
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("cards");
+        write(dir.filePath("cards/beta.json"), card("beta", "info", "2026-01-01T10:00:00+01:00"));
+        write(dir.filePath("cards/copy.json"), card("beta", "needs_you", "2026-01-01T10:00:00+01:00"));
+        CardModel model(dir.filePath("cards"));
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.data(model.index(0), CardModel::StateRole).toString(), QString("info"));
+        QVERIFY(model.error().contains("copy.json"));
+    }
+
+    void aBadSetupRecordIsNotWrittenOver()  // L8
+    {
+        QTemporaryDir dir;
+        const QString d = dir.path();
+        write(d + "/share/master/.claude/skills/herdr-master/SKILL.md", "master v1\n");
+        write(d + "/share/master/CLAUDE.md", "folder v1\n");
+        Setup::Config config;
+        config.shareDir = d + "/share";
+        config.masterDir = d + "/master";
+        config.recordFile = d + "/setup.json";
+        config.version = "1";
+        config.active = true;
+        write(config.recordFile, "{ not json");
+        Setup setup(config);
+        setup.installFiles();
+        QFile f(config.recordFile);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("{ not json"));
+    }
+
+    // ---- review 2026-12-22: M2, L4, L11, L13 ----
+
+    void techAndScoutStayHiddenWithoutTheirScripts()  // M2 (a guard: a new machine has no team/ folder)
+    {
+        QTemporaryDir dir;
+        BackendConfig config{dir.path(), "test-pane", fakeHerdr(dir.path()), dir.filePath("no.sock")};
+        config.techwatchScript = dir.filePath("team/techwatch.py");
+        config.researchScript = dir.filePath("team/techwatch-daily.py");
+        config.scoutScript = dir.filePath("team/scout.py");
+        config.scoutDailyScript = dir.filePath("team/scout-daily.py");
+        config.scoutScanStoreMatches = true;
+        Backend backend(config);
+        backend.start();
+        QVERIFY(!backend.tech()->available());
+        QVERIFY(!backend.scout()->available());
+    }
+
+    void theStateFolderIsPrivate()  // L13
+    {
+        QTemporaryDir dir;
+        const QString state = dir.filePath("state/herdr-master");
+        QString why;
+        QVERIFY(Startup::prepareStateDir(state, &why));
+        QCOMPARE(QFileInfo(state).permissions() & (QFile::ReadGroup | QFile::WriteGroup | QFile::ExeGroup
+                                                  | QFile::ReadOther | QFile::WriteOther | QFile::ExeOther),
+                 QFileDevice::Permissions());
+        // An existing folder is made private too.
+        QFile::setPermissions(state, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadOther | QFile::ExeOther);
+        QVERIFY(Startup::prepareStateDir(state, &why));
+        QVERIFY(!(QFileInfo(state).permissions() & QFile::ReadOther));
+    }
+
+    void onlyARunningAppIsTakenForOne()  // L4
+    {
+        QTemporaryDir dir;
+        QString why;
+        QLockFile first(dir.filePath("dashboard.lock"));
+        QCOMPARE(Startup::takeLock(first, 100, &why), Startup::Lock::Taken);
+        QLockFile second(dir.filePath("dashboard.lock"));
+        QCOMPARE(Startup::takeLock(second, 100, &why), Startup::Lock::Running);
+        // A folder where the lock can't be made: an error, not "already running".
+        QLockFile nowhere(dir.filePath("missing/dir/dashboard.lock"));
+        QCOMPARE(Startup::takeLock(nowhere, 100, &why), Startup::Lock::Failed);
+        QVERIFY(!why.isEmpty());
+    }
+
+    void statusFilesNeverGoToSharedTmp()  // L11
+    {
+        const QByteArray saved = qgetenv("XDG_RUNTIME_DIR");
+        qunsetenv("XDG_RUNTIME_DIR");
+        const QString dir = Backend::openStatusDir();
+        if (saved.isNull()) qunsetenv("XDG_RUNTIME_DIR"); else qputenv("XDG_RUNTIME_DIR", saved);
+        QVERIFY2(!dir.startsWith("/tmp/") && !dir.startsWith(QDir::tempPath() + "/"), qPrintable(dir));
+        QVERIFY(dir.endsWith("/herdr-master/open-status"));
+    }
+
+    // ---- review 2026-12-22: L10, L11 (float helper) ----
+
+    void aBriefingCantLoadRemoteImages()  // L10
+    {
+        // Inline HTML is shown as text: nothing is fetched, and what follows a tag isn't dropped.
+        const QString html = Links::markdownHtml("Done, see <img src=\"https://example.com/beacon.png\"> and <b>bold</b> end.", "#88c0d0");
+        QVERIFY2(!html.contains("<img"), qPrintable(html));
+        QVERIFY2(html.contains("end."), qPrintable(html));
+    }
+
+    void theFloatHelperNeverUsesSharedTmp()  // L11
+    {
+        QFile f(QStringLiteral(SRCDIR "/../bin/herdr-master-float"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray script = f.readAll();
+        QVERIFY(!script.contains(":-/tmp"));
+        QVERIFY(script.contains("XDG_CACHE_HOME"));
+    }
+
+    // ---- review 2026-12-22: M3 (privacy checks) and H2 (public identity) ----
+    // The values below are built from pieces, so kit/publish's own scan of
+    // this file doesn't stop on them.
+
+    void privacyScanCatchesTailnetsAddressesTokensAndTheWholeRepo()  // M3
+    {
+        const QString script = QStringLiteral(SRCDIR "/../kit/privacy-scan");
+        QTemporaryDir dir;
+        write(dir.filePath("private.json"), R"({"words": ["zorblax"]})");
+        auto reset = [&] {
+            QDir(dir.filePath("pkg")).removeRecursively();
+            QDir(dir.filePath("repo")).removeRecursively();
+            for (int i = 0; i < 11; ++i)
+                write(dir.filePath(QString("repo/src/View%1.qml").arg(i)), "Item { }\n");
+            write(dir.filePath("repo/README.md"), "The docs' examples: box.tail1.ts.net, 100.64.0.10, /home/you.\n");
+            write(dir.filePath("repo/kit/private.json"), R"({"words": ["zorblax"]})");  // the list itself is never scanned
+            write(dir.filePath("pkg/usr/share/applications/herdr-master.desktop"), "Exec=herdr-master\n");
+        };
+        auto scan = [&] {
+            QProcess p;
+            p.start("bash", {script, dir.filePath("private.json"), dir.filePath("pkg"), dir.filePath("repo")});
+            p.waitForFinished(30000);
+            return std::make_pair(p.exitCode(), QString::fromUtf8(p.readAllStandardError()));
+        };
+        reset();
+        auto [code, err] = scan();
+        QVERIFY2(code == 0, qPrintable(err));
+        const QList<QByteArray> leaks{
+            QByteArray("laptop.tail") + "4b2c1d.ts.net",            // a real tailnet name
+            QByteArray("ssh 192.") + "168.1.20",                      // a LAN address
+            QByteArray("peer 100.") + "101.7.9",                      // a tailnet address
+            QByteArray("token gl") + "pat-AbCdEfGhIjKlMn12",          // token shapes
+            QByteArray("key sk-") + "ant-api03-abcdefgh",
+            QByteArray("~/.claude/projects/-home-") + "alice-work",   // a home slug
+        };
+        for (const QByteArray &leak : leaks) {
+            reset();
+            write(dir.filePath("repo/src/View2.qml"), "Text { text: \"" + leak + "\" }\n");
+            std::tie(code, err) = scan();
+            QVERIFY2(code == 1, leak.constData());
+        }
+        // Outside src/: the README, the tests and the scripts are checked too.
+        reset();
+        write(dir.filePath("repo/README.md"), "Made by Zorblax.\n");
+        std::tie(code, err) = scan();
+        QVERIFY2(code == 1, qPrintable(err));
+        reset();
+        write(dir.filePath("repo/bin/helper"), QByteArray("#!/bin/sh\n# ") + "lap.tail" + "4b2c1d.ts.net\n");
+        std::tie(code, err) = scan();
+        QVERIFY2(code == 1, qPrintable(err));
+        // A PNG with text chunks (a screenshot tool's comment, a path) is refused.
+        reset();
+        QImage image(4, 4, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        QVERIFY(QDir().mkpath(dir.filePath("repo/docs")));
+        QVERIFY(image.save(dir.filePath("repo/docs/clean.png")));
+        std::tie(code, err) = scan();
+        QVERIFY2(code == 0, qPrintable(err));
+        image.setText("Comment", "taken on my laptop");
+        QVERIFY(image.save(dir.filePath("repo/docs/shot.png")));
+        std::tie(code, err) = scan();
+        QVERIFY2(code == 1 && err.contains("shot.png"), qPrintable(err));
+    }
+
+    void publishCheckRefusesWhatWouldLeak()  // M3, H2
+    {
+        const QString check = QStringLiteral(SRCDIR "/../kit/publish-check");
+        QVERIFY(QFileInfo(check).isExecutable());
+        QTemporaryDir dir;
+        const QString repo = dir.filePath("repo");
+        write(dir.filePath("private.json"), R"({"words": ["zorblax"]})");
+        auto git = [&](const QStringList &args, const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment()) {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(repo);
+            p.start("git", args);
+            p.waitForFinished(10000);
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+        auto identity = [](const QString &name, const QString &email) {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("GIT_AUTHOR_NAME", name);
+            env.insert("GIT_COMMITTER_NAME", name);
+            env.insert("GIT_AUTHOR_EMAIL", email);
+            env.insert("GIT_COMMITTER_EMAIL", email);
+            return env;
+        };
+        const auto bot = identity("handle", "handle@users.noreply.github.com");
+        auto commit = [&](const QString &file, const QByteArray &data) {
+            write(repo + "/" + file, data);
+            git({"add", "-A"});
+            git({"commit", "-q", "-m", "x"}, bot);
+        };
+        auto run = [&](const QStringList &args) {
+            QProcess p;
+            p.start("bash", QStringList{check} + args);
+            p.waitForFinished(30000);
+            return std::make_pair(p.exitCode(), QString::fromUtf8(p.readAllStandardError()));
+        };
+        QDir().mkpath(repo);
+        git({"init", "-q"});
+        commit("README.md", "hello\n");
+        auto [code, err] = run({"files", repo, dir.filePath("private.json")});
+        QVERIFY2(code == 0, qPrintable(err));
+
+        // A file name, not only file contents.
+        commit("notes/zorblax-plan.md", "plain\n");
+        std::tie(code, err) = run({"files", repo, dir.filePath("private.json")});
+        QVERIFY2(code == 1 && err.contains("zorblax-plan.md"), qPrintable(err));
+        git({"rm", "-q", "notes/zorblax-plan.md"});
+        git({"commit", "-q", "-m", "x"}, bot);
+        // A binary that isn't on kit/binary-allowlist.
+        commit("docs/blob.bin", QByteArray("\0\1\2zz", 5));
+        std::tie(code, err) = run({"files", repo, dir.filePath("private.json")});
+        QVERIFY2(code == 1 && err.contains("docs/blob.bin"), qPrintable(err));
+        commit("kit/binary-allowlist", "docs/blob.bin\n");
+        std::tie(code, err) = run({"files", repo, dir.filePath("private.json")});
+        QVERIFY2(code == 0, qPrintable(err));
+        // A tailnet name in a text file.
+        commit("docs/setup.md", QByteArray("ssh lap.tail") + "4b2c1d.ts.net\n");
+        std::tie(code, err) = run({"files", repo, dir.filePath("private.json")});
+        QVERIFY2(code == 1, qPrintable(err));
+        git({"rm", "-q", "docs/setup.md"});
+        git({"commit", "-q", "-m", "x"}, bot);
+
+        // The identity on a public commit: the handle and its noreply address only.
+        const QString good = git({"rev-parse", "HEAD"});
+        std::tie(code, err) = run({"identity", repo, good, dir.filePath("private.json"), "handle"});
+        QVERIFY2(code == 0, qPrintable(err));
+        git({"commit", "-q", "--allow-empty", "-m", "y"}, identity("Zorblax Q", "zq@example.com"));
+        std::tie(code, err) = run({"identity", repo, git({"rev-parse", "HEAD"}), dir.filePath("private.json"), "handle"});
+        QVERIFY2(code == 1, qPrintable(err));
+        git({"commit", "-q", "--allow-empty", "-m", "z"}, identity("handle", "someone@example.com"));
+        std::tie(code, err) = run({"identity", repo, git({"rev-parse", "HEAD"}), dir.filePath("private.json"), "handle"});
+        QVERIFY2(code == 1, qPrintable(err));
+    }
+
+    // ---- re-review of the fixes (silent-failure-hunter) ----
+
+    void privacyScanAllowsTheDocsExamplesAndSkipsUntrackedFiles()
+    {
+        const QString script = QStringLiteral(SRCDIR "/../kit/privacy-scan");
+        QTemporaryDir dir;
+        const QString repo = dir.filePath("repo");
+        write(dir.filePath("private.json"), R"({"words": ["zorblax"]})");
+        for (int i = 0; i < 11; ++i)
+            write(repo + QString("/src/View%1.qml").arg(i), "Item { }\n");
+        // What the tests and scripts legitimately hold: example addresses and homes.
+        write(repo + "/tests/t.cpp", QByteArray("me@") + "example.com /ho" + "me/user git@" + "github.com h@users.noreply.github.com\n");
+        write(dir.filePath("pkg/usr/share/a.desktop"), "Exec=x\n");
+        QProcess git;
+        git.setWorkingDirectory(repo);
+        git.start("git", {"init", "-q"});
+        git.waitForFinished();
+        git.start("git", {"add", "-A"});
+        git.waitForFinished();
+        write(repo + "/notes.md", "Zorblax was here\n");  // not tracked: not shipped, not scanned
+        QProcess p;
+        p.start("bash", {script, dir.filePath("private.json"), dir.filePath("pkg"), repo});
+        p.waitForFinished(30000);
+        QVERIFY2(p.exitCode() == 0, qPrintable(QString::fromUtf8(p.readAllStandardError())));
+    }
+
+    void publishCheckReadsNonAsciiNamesAndMessages()
+    {
+        const QString check = QStringLiteral(SRCDIR "/../kit/publish-check");
+        QTemporaryDir dir;
+        const QString repo = dir.filePath("repo");
+        write(dir.filePath("private.json"), R"({"words": ["zorbl[aà]x"]})");
+        write(repo + "/zorbl\xc3\xa0x.txt", "plain\n");
+        QProcess git;
+        git.setWorkingDirectory(repo);
+        for (const QStringList &args : {QStringList{"init", "-q"}, {"add", "-A"},
+                                        {"-c", "user.name=h", "-c", "user.email=h@example.com", "commit", "-q", "-m", "x"}}) {
+            git.start("git", args);
+            git.waitForFinished();
+        }
+        QProcess p;
+        p.start("bash", {check, "files", repo, dir.filePath("private.json")});
+        p.waitForFinished(30000);
+        QVERIFY2(p.exitCode() == 1, qPrintable(QString::fromUtf8(p.readAllStandardError())));
+        // The public commit message gets the full check, not only the words.
+        auto message = [&](const QByteArray &text) {
+            QProcess m;
+            m.start("bash", {check, "message", dir.filePath("private.json")});
+            m.write(text);
+            m.closeWriteChannel();
+            m.waitForFinished(30000);
+            return m.exitCode();
+        };
+        QCOMPARE(message("Fix the outbox"), 0);
+        QCOMPARE(message(QByteArray("Thanks to bob@") + "corp.io"), 1);
+        QCOMPARE(message(QByteArray("Runs on lap.tail") + "4b2c1d.ts.net"), 1);
+    }
+
+    void draftsThatCantBeReadAreNotWrittenOver()
+    {
+        QTemporaryDir dir;
+        const QString drafts = dir.filePath("dashboard-drafts.json");
+        write(drafts, "{\"alpha/q1\": \"keep me\"}");
+        QFile::setPermissions(drafts, QFileDevice::Permissions());  // exists, can't be opened
+        Backend backend(BackendConfig{dir.path(), "test-pane", fakeHerdr(dir.path()), dir.filePath("no.sock")});
+        QSignalSpy notices(&backend, &Backend::notice);
+        backend.start();
+        QTRY_VERIFY(!notices.isEmpty());
+        backend.setDraft("alpha/q1", "new");
+        backend.saveDrafts();
+        QFile::setPermissions(drafts, QFile::ReadOwner | QFile::WriteOwner);
+        QFile f(drafts);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("{\"alpha/q1\": \"keep me\"}"));
+    }
+
+    void pngMetaOnlyAllowsPictureChunks()
+    {
+        QTemporaryDir dir;
+        QImage image(4, 4, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        QVERIFY(image.save(dir.filePath("a.png")));
+        auto run = [&](const QString &file) {
+            QProcess p;
+            p.start(QStringLiteral(SRCDIR "/../kit/png-meta"), {file});
+            p.waitForFinished(10000);
+            return p.exitCode();
+        };
+        QCOMPARE(run(dir.filePath("a.png")), 0);
+        QFile f(dir.filePath("a.png"));
+        QVERIFY(f.open(QIODevice::Append));
+        f.write("hidden after the end");
+        f.close();
+        QCOMPARE(run(dir.filePath("a.png")), 1);
     }
 };
 

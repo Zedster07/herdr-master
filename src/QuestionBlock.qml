@@ -299,6 +299,50 @@ FocusScope {
                 }
             }
 
+            // HQ plugin: what kind of answer this is, only while the plugin is on.
+            // Master never sees it; HQ keeps policy/decision/preference as
+            // proposed for the user to confirm later.
+            ColumnLayout {
+                id: typePicker
+                readonly property var types: ["event", "policy", "decision", "approval", "preference", "one-off"]
+                readonly property string current: {
+                    if (backend.draftRevision < 0) return ""
+                    const picked = backend.draft(block.key + "#type")
+                    return picked !== "" ? picked : (question.type || "event")
+                }
+                visible: backend.hq.wanted && !block.answered
+                Layout.fillWidth: true
+                spacing: 2
+                RowLayout {
+                    spacing: 8
+                    Text {
+                        text: qsTr("Type")
+                        color: theme.muted
+                        font.pixelSize: 12
+                    }
+                    ComboBox {
+                        id: typeBox
+                        focusPolicy: Qt.NoFocus
+                        implicitHeight: 30
+                        model: typePicker.types.map(t => t === "event" ? qsTr("event (no type)") : t)
+                        currentIndex: Math.max(0, typePicker.types.indexOf(typePicker.current))
+                        onActivated: index => {
+                            backend.setDraft(block.key + "#type", typePicker.types[index])
+                            // A pick breaks the binding; restore it so the box follows the draft (cleared on submit).
+                            currentIndex = Qt.binding(() => Math.max(0, typePicker.types.indexOf(typePicker.current)))
+                        }
+                        Accessible.name: qsTr("Type of this answer")
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: qsTr("policy/decision/preference: kept in HQ as proposed, for you to confirm later")
+                    color: theme.muted
+                    font.pixelSize: 11
+                    wrapMode: Text.Wrap
+                }
+            }
+
             // The note (or the answer, for a text question), with images.
             Item {
                 visible: !block.answered && block.hasNote

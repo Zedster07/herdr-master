@@ -1,0 +1,21 @@
+#!/bin/bash
+# Print the one Perl regex the privacy checks use on committed text, so
+# kit/publish-check and kit/privacy-scan can't drift apart:
+#   kit/privacy-pattern <private.json>
+# The private words, home paths (/home/you and the other docs' examples are
+# kept), email addresses (example.com, else.com, github.com and GitHub's
+# noreply addresses are kept), and the shapes in kit/privacy-patterns.
+# Exit 2 if the list or the patterns can't be read: no pattern, no check.
+set -uo pipefail
+[ $# -eq 1 ] || { echo "usage: kit/privacy-pattern <private.json>" >&2; exit 2; }
+kit="$(cd "$(dirname "$0")" && pwd)"
+words="$(python3 -c '
+import json, sys
+w = json.load(open(sys.argv[1])).get("words")
+if not isinstance(w, list) or not w or not all(isinstance(x, str) and x for x in w):
+    sys.exit(sys.argv[1] + ": \"words\" must be a non-empty list of strings")
+print("|".join(w))' "$1")" || { echo "privacy-pattern: can't read the private words" >&2; exit 2; }
+[ -s "$kit/privacy-patterns" ] || { echo "privacy-pattern: $kit/privacy-patterns is missing" >&2; exit 2; }
+shapes="$(grep -v -e '^#' -e '^$' "$kit/privacy-patterns" | paste -sd'|')"
+[ -n "$shapes" ] || { echo "privacy-pattern: no patterns in $kit/privacy-patterns" >&2; exit 2; }
+printf '%s\n' "${words}|/home/(?!you\b|x\b|u\b|me\b|user\b|someone\b)[A-Za-z0-9_-]+|[A-Za-z0-9._%+-]+@(?!example\.com|else\.com|github\.com|users\.noreply\.github\.com)[A-Za-z0-9-]+\.[A-Za-z]{2,}|${shapes}"

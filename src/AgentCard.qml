@@ -97,7 +97,7 @@ Rectangle {
     Component.onDestruction: root.dying = true
     // Master's own questions (PROTOCOL.md section 17): answered here, but
     // never closed, renamed or given a task from this card.
-    readonly property bool isMaster: root.card.agent === "master" || root.card.agent === backend.target
+    readonly property bool isMaster: backend.isMasterAgent(root.card.agent)
     function startTitleEdit() {
         if (root.card.provisional || root.isMaster) return
         // Only one title at a time; the other card's typing is dropped.
@@ -152,7 +152,7 @@ Rectangle {
             return
         }
         if (backend.submitCard(card.agent))
-            win.toast(qsTr("Sent %n answers to %1", "", count).arg(backend.target))
+            win.toast(qsTr("Sent %n answers to %1", "", count).arg(backend.targetFor(root.card.agent)))
     }
 
     function stateText(state) {
@@ -315,15 +315,18 @@ Rectangle {
                 ToolTip.text: qsTr("New task (fresh session): %1 hands off, then starts again without its old conversation").arg(root.card.agent)
                 onClicked: win.askFresh(root.card.agent, root.card.label)
             }
+            // A running agent is closed; one that isn't is only dismissed.
             ChoiceButton {
-                visible: !root.gone && !root.isMaster
+                visible: !root.isMaster
                 text: "✕"
                 implicitWidth: 26
                 implicitHeight: 24
                 enabled: root.busy === ""
                 ToolTip.visible: hovered
-                ToolTip.text: qsTr("Close this session (it can be resumed from the side panel)")
-                onClicked: win.askClose(root.card.agent, root.card.label, root.card.liveStatus)
+                ToolTip.text: root.gone ? qsTr("Dismiss this card (%1 isn't running)").arg(root.card.agent)
+                                        : qsTr("Close this session (it can be resumed from the side panel)")
+                onClicked: root.gone ? win.askDismiss(root.card.agent, root.card.label)
+                                     : win.askClose(root.card.agent, root.card.label, root.card.liveStatus)
             }
         }
 

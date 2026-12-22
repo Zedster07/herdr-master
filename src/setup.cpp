@@ -69,12 +69,16 @@ bool Setup::markActive(const QString &recordFile, QString *why) {
     return true;
 }
 
-QJsonObject Setup::readRecord() const {
+QJsonObject Setup::readRecord(bool *bad) const {
+    if (bad)
+        *bad = false;
     QByteArray bytes;
     if (!readAll(m_config.recordFile, &bytes))
         return {};
     QJsonParseError error;
     const QJsonDocument doc = QJsonDocument::fromJson(bytes, &error);
+    if (!doc.isObject() && !bytes.trimmed().isEmpty() && bad)
+        *bad = true;
     if (!doc.isObject() && !bytes.trimmed().isEmpty())
         // Then every file looks like the user's own: none is updated.
         const_cast<Setup *>(this)->notice(tr("%1 isn't valid JSON (%2): Herdr Master's skills won't be updated "
@@ -104,7 +108,8 @@ bool Setup::installFiles() {
         setClaude("files", m_filesError);
         return false;
     }
-    QJsonObject record = readRecord();
+    bool recordBad = false;
+    QJsonObject record = readRecord(&recordBad);
     QJsonObject files = record["files"].toObject();
     // Shipped folder -> where its files go. The skills are in master's
     // folder (.claude/skills), so they load in master's session only.
@@ -148,7 +153,10 @@ bool Setup::installFiles() {
     record["files"] = files;
     const bool news = record["version"].toString() != m_config.version;
     record["version"] = m_config.version;
-    writeRecord(record);
+    // A record that couldn't be read stays as it is: written over, the
+    // user's own edits would count as ours from then on.
+    if (!recordBad)
+        writeRecord(record);
     if (!kept.isEmpty() && news)
         emit notice(tr("Kept your own %1. The version shipped with Herdr Master is in %2.")
                         .arg(kept.join(", "), m_config.shareDir));

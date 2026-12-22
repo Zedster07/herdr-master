@@ -152,6 +152,15 @@ Menu {
         onTriggered: menu.later(() => phoneDialog.open())
     }
     Entry {
+        shown: backend.hqAvailable
+        text: qsTr("HQ plugin")
+        hint: backend.hq.state === "off" ? qsTr("Off") : backend.hq.state === "online" ? qsTr("Online")
+              : backend.hq.state === "offline" ? qsTr("Offline") : qsTr("Token refused")
+        dot: backend.hq.state !== "off"
+        dotColor: backend.hq.state === "online" ? theme.green : backend.hq.state === "refused" ? theme.red : theme.muted
+        onTriggered: menu.later(() => hqDialog.open())
+    }
+    Entry {
         shown: backend.notificationsAvailable
         text: backend.notifications ? qsTr("Desktop notifications: on") : qsTr("Desktop notifications: off")
         hint: backend.notifications ? qsTr("Pick to turn them off") : qsTr("Pick to turn them on")

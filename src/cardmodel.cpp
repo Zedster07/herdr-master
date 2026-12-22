@@ -48,7 +48,15 @@ void CardModel::reload() {
     QStringList errors;
     QList<QVariantMap> cards;
     if (exists) {
-        for (const auto &name : QDir(m_folder).entryList({"*.json"}, QDir::Files, QDir::Name)) {
+        const QStringList names = QDir(m_folder).entryList({"*.json"}, QDir::Files, QDir::Name);
+        // A card whose file is gone has no last good version to fall back on:
+        // a new file with that name that can't be read must not revive it.
+        QSet<QString> present;
+        for (const auto &name : names)
+            present.insert(QFileInfo(name).completeBaseName());
+        for (auto it = m_lastGood.begin(); it != m_lastGood.end();)
+            it = present.contains(it.key()) ? std::next(it) : m_lastGood.erase(it);
+        for (const auto &name : names) {
             const QString agentFromFile = QFileInfo(name).completeBaseName();
             QFile file(m_folder + "/" + name);
             QJsonParseError parseError;
@@ -74,6 +82,13 @@ void CardModel::reload() {
                 errors << tr("%1: only master.json may speak for master").arg(name);
                 continue;
             }
+            // One file per agent (cards/<agent>.json): a card in another
+            // agent's file would show twice and take the other's answers.
+            if (!isMaster && card.value("agent").toString() != agentFromFile) {
+                errors << tr("%1: the card is for “%2”, which belongs in %2.json")
+                              .arg(name, card.value("agent").toString());
+                continue;
+            }
             if (isMaster) {
                 card["agent"] = QStringLiteral("master");
                 const QVariant questions = card.value("questions");
@@ -94,6 +109,8 @@ void CardModel::reload() {
             m_lastGood.insert(agentFromFile, card);
             cards << card;
         }
+    } else {
+        m_lastGood.clear();
     }
 
     m_loaded = cards;
